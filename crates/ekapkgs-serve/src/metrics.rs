@@ -1,9 +1,10 @@
 //! Prometheus metrics for the binary cache server.
 
 use prometheus::{
-    Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Registry,
-    TextEncoder, register_histogram_vec_with_registry, register_int_counter_vec_with_registry,
-    register_int_counter_with_registry, register_int_gauge_with_registry,
+    Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Registry,
+    TextEncoder, register_histogram_vec_with_registry, register_histogram_with_registry,
+    register_int_counter_vec_with_registry, register_int_counter_with_registry,
+    register_int_gauge_with_registry,
 };
 
 /// All server metrics, registered with a single prometheus registry.
@@ -26,6 +27,13 @@ pub struct Metrics {
     pub push_narinfo_total: IntCounter,
     pub push_nar_total: IntCounter,
     pub push_nar_bytes_total: IntCounter,
+    /// Failed NAR uploads by reason (`client_aborted`, `too_large`,
+    /// `ingest_error`, `spool_error`).
+    pub push_nar_failures_total: IntCounterVec,
+    /// Time NAR uploads waited for an ingest slot.
+    pub push_queue_wait_seconds: Histogram,
+    /// NAR uploads currently waiting for an ingest slot.
+    pub push_uploads_queued: IntGauge,
 
     // GC
     pub gc_runs_total: IntCounter,
@@ -116,6 +124,33 @@ impl Metrics {
         let push_nar_bytes_total = register_int_counter_with_registry!(
             "ekapkgs_push_nar_bytes_total",
             "NAR bytes received",
+            registry
+        )
+        .expect("metric");
+
+        let push_nar_failures_total = register_int_counter_vec_with_registry!(
+            "ekapkgs_push_nar_failures_total",
+            "Failed PUT NAR requests by reason",
+            &["reason"],
+            registry
+        )
+        .expect("metric");
+
+        let push_queue_wait_seconds = register_histogram_with_registry!(
+            HistogramOpts::new(
+                "ekapkgs_push_queue_wait_seconds",
+                "Time NAR uploads waited for an ingest slot",
+            )
+            .buckets(vec![
+                0.01, 0.1, 1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0
+            ]),
+            registry
+        )
+        .expect("metric");
+
+        let push_uploads_queued = register_int_gauge_with_registry!(
+            "ekapkgs_push_uploads_queued",
+            "NAR uploads waiting for an ingest slot",
             registry
         )
         .expect("metric");
@@ -222,6 +257,9 @@ impl Metrics {
             push_narinfo_total,
             push_nar_total,
             push_nar_bytes_total,
+            push_nar_failures_total,
+            push_queue_wait_seconds,
+            push_uploads_queued,
             gc_runs_total,
             gc_paths_evicted_total,
             gc_bytes_freed_total,

@@ -173,6 +173,9 @@ pub struct AppState {
     /// streamed into the store, so each holds a few body frames and one
     /// chunk at a time; the bound mostly limits disk and CPU contention.
     pub push_semaphore: Arc<tokio::sync::Semaphore>,
+    /// NAR uploads waiting for `push_semaphore`, whose bodies are spooled to
+    /// disk meanwhile so the client's connection doesn't stall.
+    pub upload_queue: Arc<api::upload::UploadQueue>,
     /// Semaphore limiting concurrent delta computations across all
     /// negotiate requests. Each loads two NARs of up to 64 MiB.
     pub delta_semaphore: Arc<tokio::sync::Semaphore>,
@@ -413,9 +416,11 @@ async fn metrics_handler(
 struct RequestTimeouts {
     /// Every request except uploads.
     request: std::time::Duration,
-    /// NAR and chunk uploads. These wait for an ingest slot, then transfer
-    /// and ingest the body, which for a large NAR takes minutes; the general
-    /// timeout failed them with 408 while they were still queued.
+    /// Uploads (every PUT). A NAR upload waits for an ingest slot, then
+    /// transfers and ingests the body, which for a large NAR takes minutes.
+    /// A narinfo write waits for the store's write lock and isn't cancelled
+    /// by the timeout, so under the general budget a 408 reported writes that
+    /// went on to succeed.
     upload: std::time::Duration,
 }
 
@@ -427,17 +432,30 @@ async fn apply_request_timeout(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    let path = req.uri().path();
-    let is_upload = req.method() == axum::http::Method::PUT
-        && (path.starts_with("/nar/") || path.starts_with("/cas/chunk/"));
-    let budget = if is_upload {
-        timeouts.upload
+    let is_upload = req.method() == axum::http::Method::PUT;
+    let (budget, setting) = if is_upload {
+        (timeouts.upload, "upload_request_timeout_secs")
     } else {
-        timeouts.request
+        (timeouts.request, "client_request_timeout_secs")
     };
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let peer = api::Peer::from_extensions(req.extensions());
     match tokio::time::timeout(budget, next.run(req)).await {
         Ok(resp) => resp,
-        Err(_) => axum::http::StatusCode::REQUEST_TIMEOUT.into_response(),
+        Err(_) => {
+            // Work already handed to the blocking pool isn't cancelled.
+            let note = if is_upload {
+                "; a write already in progress still completes"
+            } else {
+                ""
+            };
+            tracing::warn!(
+                "{method} {path} from {peer} ran past its {budget:?} budget (server.{setting}); \
+                 replied 408{note}"
+            );
+            axum::http::StatusCode::REQUEST_TIMEOUT.into_response()
+        },
     }
 }
 
@@ -504,14 +522,16 @@ fn build_http_router(
         * 8;
 
     let router = router
-        .layer(http_metrics::HttpMetricsLayer::new(
-            state.metrics.http_requests_total.clone(),
-            state.metrics.http_request_duration_seconds.clone(),
-        ))
         .layer(tower::limit::ConcurrencyLimitLayer::new(max_concurrent))
         .layer(axum::middleware::from_fn_with_state(
             timeouts,
             apply_request_timeout,
+        ))
+        // Outside the timeout, so requests that time out are counted (as 408)
+        // instead of vanishing from the metrics.
+        .layer(http_metrics::HttpMetricsLayer::new(
+            state.metrics.http_requests_total.clone(),
+            state.metrics.http_request_duration_seconds.clone(),
         ))
         .layer(axum::middleware::map_response(security_headers))
         .with_state(state);
@@ -1013,6 +1033,7 @@ async fn cmd_serve(cli: Cli) -> color_eyre::Result<()> {
     let mut enable_metrics: bool = true;
     let mut request_timeout_secs: u64 = 30;
     let mut upload_timeout_secs: u64 = 3600;
+    let mut upload_spool_max_size = config::DEFAULT_UPLOAD_SPOOL_MAX_SIZE.to_owned();
     let mut priority: u32 = 30;
     let mut store_dir: String = "/nix/store".to_owned();
     let token_store_path: PathBuf;
@@ -1180,6 +1201,7 @@ async fn cmd_serve(cli: Cli) -> color_eyre::Result<()> {
         enable_metrics = config.server.enable_metrics;
         request_timeout_secs = config.server.client_request_timeout_secs;
         upload_timeout_secs = config.server.upload_request_timeout_secs;
+        upload_spool_max_size = config.server.upload_spool_max_size;
         priority = config.server.priority;
     } else {
         bind_addr = cli.bind.unwrap_or_else(|| "127.0.0.1:8080".to_owned());
@@ -1225,6 +1247,11 @@ async fn cmd_serve(cli: Cli) -> color_eyre::Result<()> {
         .as_ref()
         .map(|root| root.join("cache_history.db"));
 
+    let upload_queue = Arc::new(new_upload_queue(
+        storage_root.as_deref(),
+        &upload_spool_max_size,
+    )?);
+
     let state = Arc::new(AppState {
         storage: storage_backend,
         signer,
@@ -1248,6 +1275,7 @@ async fn cmd_serve(cli: Cli) -> color_eyre::Result<()> {
         // full NAR body plus chunk compression buffers; 4 concurrent
         // uploads cap push memory at ~4 × 200 MiB typical.
         push_semaphore: Arc::new(tokio::sync::Semaphore::new(PUSH_PERMITS)),
+        upload_queue,
         delta_semaphore: Arc::new(tokio::sync::Semaphore::new(DELTA_PERMITS)),
         chunk_negotiate_semaphore: Arc::new(tokio::sync::Semaphore::new(CHUNK_NEGOTIATE_PERMITS)),
         // Narinfo writes are small but serialize on the castore write lock.
@@ -1320,8 +1348,11 @@ async fn cmd_serve(cli: Cli) -> color_eyre::Result<()> {
         tracing::info!("Using systemd socket activation");
         notify_ready();
         spawn_watchdog();
-        let serve = axum::serve(listener, app)
-            .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()));
+        let serve = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()));
         serve_with_drain_deadline(serve, shutdown_rx).await?;
     } else if is_unix {
         let socket_path = bind_addr.strip_prefix("unix:").unwrap();
@@ -1362,7 +1393,7 @@ async fn cmd_serve(cli: Cli) -> color_eyre::Result<()> {
         }
         let serve = axum_server::bind_rustls(addr, rustls_config)
             .handle(handle)
-            .serve(app.into_make_service());
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>());
         serve_with_drain_deadline(serve, shutdown_rx).await?;
     } else {
         let addr: SocketAddr = bind_addr.parse()?;
@@ -1375,8 +1406,11 @@ async fn cmd_serve(cli: Cli) -> color_eyre::Result<()> {
         }
         notify_ready();
         spawn_watchdog();
-        let serve = axum::serve(listener, app)
-            .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()));
+        let serve = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()));
         serve_with_drain_deadline(serve, shutdown_rx).await?;
     };
 
@@ -1385,6 +1419,31 @@ async fn cmd_serve(cli: Cli) -> color_eyre::Result<()> {
     state.storage.on_shutdown();
 
     Ok(())
+}
+
+/// The upload queue, spooling to `{storage_root}/spool` (or the temp
+/// directory when there's no storage directory).
+fn new_upload_queue(
+    storage_root: Option<&std::path::Path>,
+    spool_max_size: &str,
+) -> color_eyre::Result<api::upload::UploadQueue> {
+    use color_eyre::eyre::WrapErr;
+
+    let limit =
+        gc::parse_byte_size(spool_max_size).wrap_err("invalid server.upload_spool_max_size")?;
+    let dir = storage_root.map_or_else(std::env::temp_dir, |root| root.join("spool"));
+    if limit > 0 {
+        std::fs::create_dir_all(&dir)
+            .wrap_err_with(|| format!("creating upload spool directory {}", dir.display()))?;
+        tracing::info!(
+            "Queued uploads spool up to {} to {}",
+            ekapkgs_ui::format::format_bytes(limit),
+            dir.display()
+        );
+    } else {
+        tracing::info!("Upload spooling disabled: queued uploads wait unread");
+    }
+    Ok(api::upload::UploadQueue::new(dir, limit))
 }
 
 fn log_gc_config(config: &gc::GcConfig) {

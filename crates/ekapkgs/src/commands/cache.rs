@@ -691,45 +691,8 @@ async fn push_single_path(
         narinfo.push_str(&format!("CA: {ca}\n"));
     }
 
-    // Stream the NAR straight from `nix-store --dump` to the server. Buffering
-    // it held a full copy of every in-flight NAR in memory, which for large
-    // outputs pushed the client to many GiB per process.
-    let mut dump = tokio::process::Command::new("nix-store")
-        .arg("--dump")
-        .arg(store_path)
-        .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let stdout = dump
-        .stdout
-        .take()
-        .ok_or_else(|| color_eyre::eyre::eyre!("nix-store --dump has no stdout"))?;
-
     let nar_upload_url = format!("{base_url}/{nar_url}");
-    let mut req = client
-        .put(&nar_upload_url)
-        // A dump that ends early no longer matches this length, so the
-        // request fails instead of uploading a truncated NAR.
-        .header(reqwest::header::CONTENT_LENGTH, info.nar_size)
-        .body(reqwest::Body::wrap_stream(read_chunks(stdout)));
-    if let Some(t) = token {
-        req = req.header("Authorization", format!("Bearer {t}"));
-    }
-    let sent = req.send().await;
-    let dump_status = dump.wait().await?;
-    if !dump_status.success() {
-        return Err(color_eyre::eyre::eyre!(
-            "nix-store --dump failed for {store_path}: {dump_status}"
-        ));
-    }
-    let resp = sent?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(color_eyre::eyre::eyre!(
-            "NAR upload failed: {status} {body}"
-        ));
-    }
+    upload_nar(client, &nar_upload_url, token, store_path, info.nar_size).await?;
 
     let narinfo_url = format!("{base_url}/{hash}.narinfo");
     let resp = send_idempotent(|| {
@@ -752,6 +715,192 @@ async fn push_single_path(
         nar_size: info.nar_size,
         upload_size: info.nar_size,
     })
+}
+
+/// Attempts for a NAR upload that fails in a way a retry can fix: no response
+/// (connection refused, reset or timed out) or a busy/restarting server.
+const NAR_UPLOAD_ATTEMPTS: u32 = 3;
+
+/// Upload a store path's NAR, retrying failures a retry can fix.
+async fn upload_nar(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    store_path: &str,
+    nar_size: u64,
+) -> color_eyre::Result<()> {
+    let mut delay = std::time::Duration::from_secs(2);
+    let mut attempt = 1;
+    loop {
+        match upload_nar_once(client, url, token, store_path, nar_size).await {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < NAR_UPLOAD_ATTEMPTS && e.is_retryable() => {
+                tracing::warn!(
+                    "NAR upload of {store_path} failed (attempt {attempt} of \
+                     {NAR_UPLOAD_ATTEMPTS}), retrying in {delay:?}: {e}"
+                );
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+                attempt += 1;
+            },
+            Err(e) => return Err(color_eyre::eyre::eyre!("NAR upload failed: {e}")),
+        }
+    }
+}
+
+/// Why one NAR upload attempt failed.
+enum NarUploadError {
+    /// No response: the connection was refused, reset or timed out.
+    Request(reqwest::Error),
+    /// The server answered with an error status.
+    Status(reqwest::StatusCode, String),
+    /// `nix-store --dump` failed on its own, not because the upload stopped
+    /// reading its output.
+    Dump(String),
+    Other(color_eyre::Report),
+}
+
+impl NarUploadError {
+    fn is_retryable(&self) -> bool {
+        match self {
+            Self::Request(e) => e.is_connect() || e.is_timeout() || e.is_request(),
+            Self::Status(status, _) => is_retryable_status(*status),
+            Self::Dump(_) | Self::Other(_) => false,
+        }
+    }
+}
+
+impl std::fmt::Display for NarUploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Request(e) => {
+                f.write_str(&error_chain(e))?;
+                if has_timed_out_io_error(e) {
+                    write!(
+                        f,
+                        " (the server stopped reading the upload for {}s or stopped answering; \
+                         its log says which upload it was working on)",
+                        UPLOAD_STALL_TIMEOUT.as_secs()
+                    )?;
+                }
+                Ok(())
+            },
+            Self::Status(status, body) if body.is_empty() => write!(f, "server replied {status}"),
+            Self::Status(status, body) => write!(f, "server replied {status}: {body}"),
+            Self::Dump(msg) => f.write_str(msg),
+            Self::Other(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+/// An error and its sources, joined with ": ".
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        let msg = s.to_string();
+        if !out.ends_with(&msg) {
+            out.push_str(": ");
+            out.push_str(&msg);
+        }
+        source = s.source();
+    }
+    out
+}
+
+/// Whether the connection failed with ETIMEDOUT: the kernel gave up on it
+/// (`TCP_USER_TIMEOUT` or retransmissions), as opposed to a request timeout.
+fn has_timed_out_io_error(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(e);
+    while let Some(s) = source {
+        if let Some(io) = s.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::TimedOut {
+                return true;
+            }
+        }
+        source = s.source();
+    }
+    false
+}
+
+/// One attempt at streaming a NAR from `nix-store --dump` to the server.
+async fn upload_nar_once(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    store_path: &str,
+    nar_size: u64,
+) -> Result<(), NarUploadError> {
+    use tokio::io::AsyncReadExt;
+
+    // Stream the NAR straight from `nix-store --dump` to the server. Buffering
+    // it held a full copy of every in-flight NAR in memory, which for large
+    // outputs pushed the client to many GiB per process.
+    let mut dump = tokio::process::Command::new("nix-store")
+        .arg("--dump")
+        .arg(store_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| NarUploadError::Other(e.into()))?;
+    let (Some(stdout), Some(mut stderr)) = (dump.stdout.take(), dump.stderr.take()) else {
+        return Err(NarUploadError::Other(color_eyre::eyre::eyre!(
+            "nix-store --dump has no stdout or stderr"
+        )));
+    };
+    // Read stderr alongside the upload so nix-store can't block on it.
+    let stderr = tokio::spawn(async move {
+        let mut out = String::new();
+        let _ = stderr.read_to_string(&mut out).await;
+        out
+    });
+
+    let mut req = client
+        .put(url)
+        // A dump that ends early no longer matches this length, so the
+        // request fails instead of uploading a truncated NAR.
+        .header(reqwest::header::CONTENT_LENGTH, nar_size)
+        .body(reqwest::Body::wrap_stream(read_chunks(stdout)));
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    let sent = req.send().await;
+    let dump_status = dump
+        .wait()
+        .await
+        .map_err(|e| NarUploadError::Other(e.into()))?;
+    let dump_stderr = stderr.await.unwrap_or_default();
+    let dump_error = (!dump_status.success()).then(|| {
+        let msg = dump_stderr.trim();
+        if msg.is_empty() {
+            format!("nix-store --dump failed for {store_path}: {dump_status}")
+        } else {
+            format!("nix-store --dump failed for {store_path}: {dump_status}: {msg}")
+        }
+    });
+    // When the upload fails, the request stops reading the dump and
+    // nix-store dies of a broken pipe. The upload's error is the cause then.
+    let dump_broke_pipe = dump_stderr.contains("Broken pipe");
+
+    match sent {
+        Err(e) => match dump_error {
+            Some(msg) if !dump_broke_pipe => Err(NarUploadError::Dump(msg)),
+            _ => Err(NarUploadError::Request(e)),
+        },
+        Ok(resp) if !resp.status().is_success() => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            Err(NarUploadError::Status(status, body.trim().to_owned()))
+        },
+        Ok(_) => dump_error.map_or(Ok(()), |msg| Err(NarUploadError::Dump(msg))),
+    }
+}
+
+/// Responses a retry can fix: the server timed out, is overloaded, or is
+/// restarting.
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504)
 }
 
 /// Read `r` to EOF as a stream of buffers, for use as a streaming request body.
@@ -787,30 +936,50 @@ const METADATA_ATTEMPTS: u32 = 4;
 /// limit; more only queues on the server while it holds request bodies.
 const PUSH_CONCURRENCY: usize = 4;
 
+/// How long the server may leave an upload unread before the kernel drops
+/// the connection (`TCP_USER_TIMEOUT`). reqwest sets 30s by default, which
+/// aborted uploads queued on the server behind other ingests: a server that
+/// isn't reading an upload yet looks like a dead peer to a short user
+/// timeout. Kept finite so a wedged server can't hang a push forever.
+const UPLOAD_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// HTTP client for pushing to a cache.
 fn push_http_client() -> color_eyre::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .build()?)
+    let builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
+    // reqwest only sets a TCP user timeout on these platforms.
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    let builder = builder.tcp_user_timeout(UPLOAD_STALL_TIMEOUT);
+    Ok(builder.build()?)
 }
 
-/// Send an idempotent request, retrying with backoff when it fails to connect
-/// or times out. `build` is called once per attempt.
+/// Send an idempotent request, retrying with backoff when it fails to
+/// connect, times out, or gets a response a retry can fix (408, 429, 502,
+/// 503, 504). `build` is called once per attempt.
 async fn send_idempotent(
     build: impl Fn() -> reqwest::RequestBuilder,
 ) -> reqwest::Result<reqwest::Response> {
     let mut delay = std::time::Duration::from_secs(1);
     let mut attempt = 1;
     loop {
-        match build().timeout(METADATA_TIMEOUT).send().await {
-            Err(e) if attempt < METADATA_ATTEMPTS && (e.is_connect() || e.is_timeout()) => {
-                tracing::debug!("attempt {attempt} failed, retrying in {delay:?}: {e}");
-                tokio::time::sleep(delay).await;
-                delay *= 2;
-                attempt += 1;
-            },
-            other => return other,
+        let result = build().timeout(METADATA_TIMEOUT).send().await;
+        let retry = attempt < METADATA_ATTEMPTS
+            && match &result {
+                Err(e) => e.is_connect() || e.is_timeout(),
+                Ok(resp) => is_retryable_status(resp.status()),
+            };
+        if !retry {
+            return result;
         }
+        match &result {
+            Err(e) => tracing::debug!("attempt {attempt} failed, retrying in {delay:?}: {e}"),
+            Ok(resp) => tracing::debug!(
+                "attempt {attempt} got {}, retrying in {delay:?}",
+                resp.status()
+            ),
+        }
+        tokio::time::sleep(delay).await;
+        delay *= 2;
+        attempt += 1;
     }
 }
 
