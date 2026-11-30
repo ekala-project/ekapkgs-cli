@@ -740,6 +740,20 @@ fn memory_stats(state: &AppState) -> MemoryStats {
             format!("{in_use} of {total} in use; {each}"),
         ));
     }
+    // Their bodies are spooled to disk, not memory; shown here so a backlog
+    // is visible next to the in-flight uploads.
+    let queue = &state.upload_queue;
+    let fb = ekapkgs_ui::format::format_bytes;
+    components.push(limit(
+        "queued uploads",
+        0,
+        queue.queued() as u64,
+        format!(
+            "waiting for an upload slot; {} of {} spooled to disk",
+            fb(queue.spooled_bytes()),
+            fb(queue.spool_limit())
+        ),
+    ));
 
     let allocator = crate::memstats::AllocatorMemory::read().map(|a| AllocatorStats {
         name: "jemalloc".to_owned(),

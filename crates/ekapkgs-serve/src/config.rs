@@ -34,6 +34,14 @@ pub struct ServerConfig {
     /// report a write that succeeded as failed. Default: 3600.
     #[serde(default = "default_upload_request_timeout")]
     pub upload_request_timeout_secs: u64,
+    /// Most disk space NAR uploads waiting for an ingest slot may use to
+    /// spool their bodies, e.g. "16GiB". A queued upload is read into an
+    /// anonymous file in the storage directory rather than left unread on
+    /// the socket, where clients with a TCP user timeout (reqwest's default
+    /// is 30s) give up on it. Uploads beyond the limit wait unread. "0"
+    /// disables spooling. Default: "16GiB".
+    #[serde(default = "default_upload_spool_max_size")]
+    pub upload_spool_max_size: String,
     /// Expose /metrics endpoint. Default: true.
     /// Set to false to disable the metrics endpoint entirely.
     /// Consider binding to a separate internal address or using a reverse proxy
@@ -56,6 +64,12 @@ fn default_request_timeout() -> u64 {
 
 fn default_upload_request_timeout() -> u64 {
     3600
+}
+
+pub const DEFAULT_UPLOAD_SPOOL_MAX_SIZE: &str = "16GiB";
+
+fn default_upload_spool_max_size() -> String {
+    DEFAULT_UPLOAD_SPOOL_MAX_SIZE.to_owned()
 }
 
 #[derive(Debug, Deserialize)]

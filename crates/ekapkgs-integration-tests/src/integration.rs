@@ -193,6 +193,12 @@ secret_key_file = "{}"
     }
 
     fn start_castore_with_tokens(token_names: &[&str]) -> Self {
+        Self::start_castore_with_server_config(token_names, "")
+    }
+
+    /// Start a castore server with `server_config` added to its `[server]`
+    /// section.
+    fn start_castore_with_server_config(token_names: &[&str], server_config: &str) -> Self {
         let cache_dir = TempDir::new().expect("create cache dir");
         let signing_key_dir = TempDir::new().expect("create key dir");
         let token_dir = TempDir::new().expect("create token dir");
@@ -219,6 +225,7 @@ secret_key_file = "{}"
             r#"
 [server]
 bind = "127.0.0.1:0"
+{server_config}
 
 [storage]
 backend = "castore"
@@ -264,6 +271,23 @@ secret_key_file = "{}"
             _token_dir: token_dir,
             _signing_key_dir: signing_key_dir,
         }
+    }
+
+    /// Stop the server and return what it logged.
+    fn stop_and_read_log(&mut self) -> String {
+        use std::io::Read;
+
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // The log goes to stdout; panics and early errors to stderr.
+        let mut log = String::new();
+        if let Some(mut stdout) = self.child.stdout.take() {
+            let _ = stdout.read_to_string(&mut log);
+        }
+        if let Some(mut stderr) = self.child.stderr.take() {
+            let _ = stderr.read_to_string(&mut log);
+        }
+        log
     }
 
     fn write_narinfo(&self, hash: &str, narinfo: &str) {
@@ -2337,4 +2361,117 @@ async fn test_ekapkgs_cache_info_castore() {
     assert!(body.contains("UniqueFiles:"));
     assert!(body.contains("FileChunkRefs:"));
     assert!(body.contains("TotalNarSize:"));
+}
+
+// ===== Queued uploads =====
+
+/// Concurrent NAR ingests the server allows (`ekapkgs_serve::PUSH_PERMITS`).
+const PUSH_PERMITS: usize = 4;
+
+/// Hashes for uploads that hold an ingest slot without finishing.
+const HASH_STALLED: [&str; PUSH_PERMITS] = [
+    "s0s0s0s0s0s0s0s0s0s0s0s0s0s0s0s0",
+    "s1s1s1s1s1s1s1s1s1s1s1s1s1s1s1s1",
+    "s2s2s2s2s2s2s2s2s2s2s2s2s2s2s2s2",
+    "s3s3s3s3s3s3s3s3s3s3s3s3s3s3s3s3",
+];
+const HASH_QUEUED: &str = "q0q0q0q0q0q0q0q0q0q0q0q0q0q0q0q0";
+
+/// Start a NAR upload and stop sending partway: the server gives it an
+/// ingest slot, which stays taken until the returned connection is dropped.
+async fn start_stalled_upload(port: u16, hash: &str, token: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let head = format!(
+        "PUT /nar/{hash}.nar HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \
+         {token}\r\nContent-Length: 1000000\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    // The start of a NAR, so the ingest begins and waits for the rest.
+    let mut nar = Vec::new();
+    nar_write_str(&mut nar, "nix-archive-1");
+    stream.write_all(&nar).await.unwrap();
+    stream
+}
+
+/// Occupy every ingest slot, then push a 64 MiB NAR (far more than the
+/// socket buffers hold) with a client whose TCP user timeout is 2s, and free
+/// the slots only after that timeout has passed. This is what reqwest-based
+/// clients (30s by default) ran into behind long ingests.
+async fn push_behind_stalled_uploads(server: &TestServer, nar: &[u8]) -> reqwest::Result<u16> {
+    let token = "test_token_writer";
+    let mut stalled = Vec::new();
+    for hash in HASH_STALLED {
+        stalled.push(start_stalled_upload(server.port, hash, token).await);
+    }
+    // Let the server hand the stalled uploads their slots first.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let client = reqwest::Client::builder()
+        .tcp_user_timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let upload = client
+        .put(format!("{}/nar/{HASH_QUEUED}.nar", server.base_url()))
+        .header("Authorization", format!("Bearer {token}"))
+        .body(nar.to_vec())
+        .send();
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        drop(stalled);
+    };
+    let (result, ()) = tokio::join!(upload, release);
+    result.map(|resp| resp.status().as_u16())
+}
+
+fn queued_test_nar() -> Vec<u8> {
+    build_dir_test_nar(&[("big", &vec![7u8; 64 << 20])])
+}
+
+#[tokio::test]
+async fn test_queued_upload_is_spooled_not_stalled() {
+    let server = TestServer::start_castore_with_tokens(&["writer"]);
+    let nar = queued_test_nar();
+
+    let status = push_behind_stalled_uploads(&server, &nar)
+        .await
+        .expect("queued upload should keep moving while it waits for a slot");
+    assert_eq!(status, 200);
+
+    // The spooled body was ingested intact.
+    let resp = reqwest::get(format!("{}/nar/{HASH_QUEUED}.nar", server.base_url()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.bytes().await.unwrap() == nar, "NAR read back differs");
+}
+
+#[tokio::test]
+async fn test_unspooled_queued_upload_abort_is_logged() {
+    let mut server =
+        TestServer::start_castore_with_server_config(&["writer"], "upload_spool_max_size = \"0\"");
+    let nar = queued_test_nar();
+
+    // Without spooling the server leaves the body unread, and the client's
+    // kernel drops the connection after its TCP user timeout.
+    let err = push_behind_stalled_uploads(&server, &nar)
+        .await
+        .expect_err("upload left unread past the client's TCP user timeout");
+    assert!(err.is_request(), "unexpected error: {err:?}");
+
+    // Give the server a moment to notice once it picks the upload up.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let log = server.stop_and_read_log();
+    assert!(
+        log.contains(&format!("NAR upload {HASH_QUEUED}.nar from 127.0.0.1:"))
+            && log.contains("cut off"),
+        "server log should say which upload was cut off:\n{log}"
+    );
+    assert!(
+        log.contains("with the body unread"),
+        "server log should say the body was left unread:\n{log}"
+    );
 }

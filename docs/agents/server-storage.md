@@ -115,6 +115,15 @@ Startup never scans the database, so systemd's start timeout can't be hit on a l
 
 Each step of `CastoreBackend::new`/`open_db` logs at info level: database and WAL size, open time, schema version, missing GC indexes being built, clean-shutdown state, pack count, and a summary of which background tasks will run. Background tasks (warmup, integrity check, backfill, recovery) log when they start and finish. Backfill and recovery also log progress every 30 s (`PROGRESS_INTERVAL`, `TableProgress`).
 
+### Uploads (`PUT /nar`, `api/upload.rs`)
+
+- At most `PUSH_PERMITS` (4) NARs ingest at once. An upload that has to wait is counted in `UploadQueue` and its body is spooled to an anonymous file in `{root}/spool` until it gets a slot. The ingest then reads the spool, then the rest of the body.
+- Why spool: if the server stops reading, the client's TCP window closes. Clients that set `TCP_USER_TIMEOUT` (reqwest defaults to 30s on Linux) then have their kernel drop the connection with ETIMEDOUT. That broke `ekapkgs cache push` from post-build hooks whenever uploads queued behind a long ingest.
+- `server.upload_spool_max_size` (default `"16GiB"`, `"0"` disables) caps spooled bytes across all queued uploads. Past the cap, uploads wait unread again, and a warning says so.
+- `server.upload_request_timeout_secs` (3600) covers every PUT, narinfos included. A narinfo write isn't cancelled by the timeout, so the 30s general budget used to answer 408 for writes that then succeeded.
+- Diagnostics: a failed upload logs one warning with the peer address, the bytes received vs Content-Length, the queue wait, how long the body sat unread, and whether it failed while queued or how far into its ingest. Narinfo writes over 10s log where the time went, and every 408 is logged with its budget. Metrics: `ekapkgs_push_nar_failures_total{reason}`, `ekapkgs_push_queue_wait_seconds`, `ekapkgs_push_uploads_queued`. The HTTP metrics layer wraps the timeout, so 408s show up in `ekapkgs_http_requests_total`. `ekapkgs cache status` shows queued uploads and spool usage.
+- Client (`commands/cache.rs`): the push client sets `TCP_USER_TIMEOUT` to 600s, retries a NAR upload up to 3 times on connection errors and 408/429/502/503/504, and reports the HTTP error rather than the broken pipe `nix-store --dump` dies of when an upload is cut off.
+
 ### Memory introspection
 
 `CacheStatus` returns `MemoryStats`, and `ekapkgs cache status` prints it. It has process totals from `/proc/self/status` (RSS, anonymous, file-backed, peak) and one `MemoryComponent` per large structure (`CastoreBackend::memory_components` plus the narinfo/delta caches and in-flight semaphore counts in `api/negotiate.rs`). Locks are only `try_lock`ed, so a busy structure shows as busy instead of blocking the RPC.
