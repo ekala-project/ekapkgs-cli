@@ -10,6 +10,18 @@ mod signing;
 mod storage;
 mod tokens;
 
+/// jemalloc returns freed memory to the kernel, where glibc malloc kept
+/// gigabytes of freed upload buffers resident indefinitely. It replaces
+/// `malloc` for the whole process, so SQLite and zstd use it too.
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Default cap on tokio worker threads. Heavy work runs on the blocking
+/// pool, so one async worker per core (128 on large hosts) only spreads
+/// allocations over more thread caches. `TOKIO_WORKER_THREADS` overrides it.
+const MAX_WORKER_THREADS: usize = 16;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -154,15 +166,20 @@ pub struct AppState {
     pub priority: u32,
     /// Virtual store directory advertised to clients.
     pub store_dir: String,
-    /// Semaphore limiting concurrent memory-heavy operations (NAR
-    /// downloads, gRPC streaming, delta computation). Each permit
-    /// represents a slot that may hold a full NAR in memory.
+    /// Semaphore limiting concurrent NAR serves (HTTP downloads and gRPC
+    /// streaming). Serves are streamed, so each holds a few buffers.
     pub nar_semaphore: Arc<tokio::sync::Semaphore>,
-    /// Semaphore limiting concurrent NAR upload ingestion.
-    /// Each upload may hold the full NAR body (up to 8 GiB) plus
-    /// in-flight compression buffers. Without a bound, concurrent
-    /// pushes can exhaust memory and trigger OOM kills.
+    /// Semaphore limiting concurrent NAR upload ingestion. Uploads are
+    /// streamed into the store, so each holds a few body frames and one
+    /// chunk at a time; the bound mostly limits disk and CPU contention.
     pub push_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Semaphore limiting concurrent delta computations across all
+    /// negotiate requests. Each loads two NARs of up to 64 MiB.
+    pub delta_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Semaphore limiting concurrent `NegotiateChunks` requests. Each can
+    /// build a set of up to 500K chunk digests and a response of up to
+    /// 64 MiB.
+    pub chunk_negotiate_semaphore: Arc<tokio::sync::Semaphore>,
     /// Semaphore limiting concurrent narinfo uploads waiting on the storage
     /// write lock. Each waiter occupies a blocking-pool thread; without a
     /// bound, a burst of pushes can fill the pool behind one long NAR ingest.
@@ -176,6 +193,13 @@ pub const NAR_PERMITS: usize = 8;
 
 /// Concurrent NAR uploads (`AppState::push_semaphore`).
 pub const PUSH_PERMITS: usize = 4;
+
+/// Concurrent delta computations (`AppState::delta_semaphore`). Each holds
+/// up to two 64 MiB NARs plus the zstd dictionary and output.
+pub const DELTA_PERMITS: usize = 4;
+
+/// Concurrent `NegotiateChunks` requests (`AppState::chunk_negotiate_semaphore`).
+pub const CHUNK_NEGOTIATE_PERMITS: usize = 8;
 
 /// Cache for computed delta NARs, keyed by (base_hash, target_hash).
 ///
@@ -499,8 +523,28 @@ fn build_http_router(
     }
 }
 
-#[tokio::main]
-async fn main() -> color_eyre::Result<()> {
+fn main() -> color_eyre::Result<()> {
+    enable_allocator_background_threads();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.enable_all();
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        runtime.worker_threads(cores.min(MAX_WORKER_THREADS));
+    }
+    runtime.build()?.block_on(async_main())
+}
+
+/// Turn on jemalloc's background purge threads. Without them, freed pages
+/// are only returned to the kernel when something allocates, so an idle
+/// server keeps its peak memory resident.
+fn enable_allocator_background_threads() {
+    #[cfg(not(target_env = "msvc"))]
+    if let Err(e) = tikv_jemalloc_ctl::background_thread::write(true) {
+        eprintln!("warning: could not enable jemalloc background threads: {e}");
+    }
+}
+
+async fn async_main() -> color_eyre::Result<()> {
     color_eyre::install()?;
     let mut cli = Cli::parse();
     ekapkgs_ui::logging::init(&cli.verbose);
@@ -1204,6 +1248,8 @@ async fn cmd_serve(cli: Cli) -> color_eyre::Result<()> {
         // full NAR body plus chunk compression buffers; 4 concurrent
         // uploads cap push memory at ~4 × 200 MiB typical.
         push_semaphore: Arc::new(tokio::sync::Semaphore::new(PUSH_PERMITS)),
+        delta_semaphore: Arc::new(tokio::sync::Semaphore::new(DELTA_PERMITS)),
+        chunk_negotiate_semaphore: Arc::new(tokio::sync::Semaphore::new(CHUNK_NEGOTIATE_PERMITS)),
         // Narinfo writes are small but serialize on the castore write lock.
         // Bound the waiters so they cannot fill the blocking pool.
         narinfo_write_semaphore: Arc::new(tokio::sync::Semaphore::new(16)),

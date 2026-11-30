@@ -157,6 +157,28 @@ message MemoryStats {
   uint64 peak_rss_bytes = 4;
   // Large in-memory structures held by the server.
   repeated MemoryComponent components = 5;
+  // Heap allocator statistics. Unset when the server's allocator doesn't
+  // report them.
+  AllocatorStats allocator = 6;
+}
+
+// Heap statistics from the server's allocator (jemalloc). They cover every
+// heap allocation in the process, including SQLite's and zstd's.
+message AllocatorStats {
+  // Allocator name, e.g. "jemalloc".
+  string name = 1;
+  // Bytes in live allocations.
+  uint64 allocated_bytes = 2;
+  // Bytes in pages that hold live allocations.
+  uint64 active_bytes = 3;
+  // Allocator metadata.
+  uint64 metadata_bytes = 4;
+  // Resident bytes held by the allocator: active pages, metadata, and free
+  // pages not yet returned to the kernel. An upper bound: it may count pages
+  // that were already purged.
+  uint64 resident_bytes = 5;
+  // Address space kept mapped but returned to the kernel (not resident).
+  uint64 retained_bytes = 6;
 }
 
 message MemoryComponent {

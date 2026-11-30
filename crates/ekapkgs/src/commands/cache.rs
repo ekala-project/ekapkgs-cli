@@ -207,6 +207,33 @@ fn print_memory(memory: &ekapkgs_protocol::ekapkgs::v1::MemoryStats) {
         );
     }
 
+    if let Some(a) = &memory.allocator {
+        // jemalloc's `resident` is an upper bound (it counts pages that may
+        // already have been purged), so it is shown as such and not
+        // subtracted from the process totals.
+        println!(
+            "  Heap ({}): {} live in {} of pages, {} metadata; up to {} resident",
+            a.name,
+            fb(a.allocated_bytes),
+            fb(a.active_bytes),
+            fb(a.metadata_bytes),
+            fb(a.resident_bytes),
+        );
+    } else if memory.rss_anon_bytes > 0 {
+        // Without allocator stats, show how much anonymous memory the listed
+        // components don't explain (limits counted at their maximum).
+        let listed: u64 = memory
+            .components
+            .iter()
+            .filter(|c| !c.name.contains("file-backed"))
+            .map(|c| c.bytes)
+            .sum();
+        println!(
+            "  Not attributed: at least {} of anonymous memory (allocator overhead or untracked)",
+            fb(memory.rss_anon_bytes.saturating_sub(listed)),
+        );
+    }
+
     let width = memory
         .components
         .iter()
