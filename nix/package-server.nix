@@ -6,6 +6,7 @@
   aws-lc,
   sqlite,
   zstd,
+  rust-jemalloc-sys,
   nix,
   makeWrapper,
 }:
@@ -41,6 +42,11 @@ rustPlatform.buildRustPackage {
     aws-lc
     sqlite
     zstd
+    # Link the system jemalloc instead of building the vendored copy. Its
+    # setup hook sets JEMALLOC_OVERRIDE, which nixpkgs' cargo setup hook
+    # otherwise points at a sentinel path that fails the build. Unprefixed
+    # to match tikv-jemallocator's unprefixed_malloc_on_supported_platforms.
+    (rust-jemalloc-sys.override { unprefixed = true; })
   ];
 
   doCheck = false;
