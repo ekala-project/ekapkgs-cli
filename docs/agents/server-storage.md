@@ -55,15 +55,18 @@ The process exits without dropping `CastoreBackend` (background threads hold `Ar
 
 While starting, `ekapkgs-serve` sends systemd `EXTEND_TIMEOUT_USEC` every 10s until READY, so a slow database open isn't killed by `TimeoutStartSec`. Being killed there would leave the database unclean and make the next start slower.
 
-### Ingest flow (`put_nar`)
+### Ingest flow (`put_nar_from`)
 
-1. Parse incoming NAR into a `NarNode` tree (`ekapkgs-nix/src/nar.rs`)
-2. Recursively walk the tree (`ingest_node`):
-   - **Files**: FastCDC chunk the content, write chunk files to disk (idempotent), record chunks and file-chunk mappings in DB
-   - **Directories**: Serialize as `CaDirectory` protobuf, store in SQLite with blake3 digest
-   - **Symlinks**: Encoded directly in the CaNode tree
-3. Store root CaNode + narinfo metadata in `cas_paths`
-4. All DB writes wrapped in a single SQLite transaction for crash safety
+Uploads are streamed: memory per upload is a few body frames plus one chunk, whatever the NAR's size. `PUT /nar` (`api/upload.rs`) forwards body frames through a bounded channel (`pump_body` → `ChannelReader`) to `StorageBackend::put_nar_from` on the blocking pool. `put_nar(data)` is a wrapper over the same path.
+
+1. `parse_nar_stream` (`ekapkgs-nix/src/nar.rs`) reads the NAR incrementally and calls a `NarVisitor` (`CasIngest`) bottom-up. It rejects entry names that are empty, `.`, `..`, or contain `/` or NUL, and nesting deeper than 256.
+   - **Files**: `fastcdc::v2020::StreamCDC` chunks the contents as they arrive (same cut points as in-memory `FastCDC`, so dedup is unaffected). `stage_chunk` writes each new chunk to a pack or chunk file right away, outside any transaction, and records only its row in `IngestRows`.
+   - **Directories**: serialized as `CaDirectory` protobuf, keyed by blake3 digest
+   - **Symlinks**: encoded directly in the CaNode tree
+2. `HashingReader` computes the NAR's sha256 and size for the placeholder narinfo of a NAR uploaded before its narinfo.
+3. `commit_ingest` takes the write lock and inserts all rows (chunks, file_chunks, path_files, directories, `cas_paths`) in one transaction. The lock is held only for the inserts, not for chunking, compression or network reads.
+
+Chunks the store already had are not rewritten; `commit_ingest` re-checks their rows inside the transaction and fails the upload (the client retries) if GC evicted one in between. A chunk with no row is written fresh, replacing any orphan file from an earlier failed upload. Two concurrent uploads of the same small chunk can both append it to a pack; the extra record is dead bytes, like those GC leaves.
 
 ### Retrieval flow (`get_nar`)
 
@@ -116,7 +119,27 @@ Each step of `CastoreBackend::new`/`open_db` logs at info level: database and WA
 
 `CacheStatus` returns `MemoryStats`, and `ekapkgs cache status` prints it. It has process totals from `/proc/self/status` (RSS, anonymous, file-backed, peak) and one `MemoryComponent` per large structure (`CastoreBackend::memory_components` plus the narinfo/delta caches and in-flight semaphore counts in `api/negotiate.rs`). Locks are only `try_lock`ed, so a busy structure shows as busy instead of blocking the RPC.
 
-`unsafe_code` is forbidden, so SQLite's own allocator stats (`sqlite3_db_status`) aren't available. SQLite page caches are reported as their `PRAGMA cache_size` limits (`is_limit`): 64 MiB for the writer (512 MiB during recovery) and 128 MiB for each reader connection that has been opened. The mmapped database's resident pages come from `/proc/self/smaps`.
+`unsafe_code` is forbidden, so SQLite's own allocator stats (`sqlite3_db_status`) aren't available. SQLite page caches are reported as their `PRAGMA cache_size` limits (`is_limit`): 64 MiB for the writer (512 MiB during recovery) and 16 MiB for each reader connection that is open. The mmapped database's resident pages come from `/proc/self/smaps`; each connection maps the file separately, so they are summed as `Pss`, which counts a page once however many connections map it (the plain `Rss` sum is shown in the detail).
+
+`MemoryStats.allocator` carries jemalloc's stats (`tikv_jemalloc_ctl::stats`): live bytes, active pages, metadata, and resident (an upper bound). jemalloc replaces `malloc` for the whole process, so these include SQLite's and zstd's allocations.
+
+### Allocator and threads
+
+`ekapkgs-serve` uses jemalloc (`tikv-jemallocator`, unprefixed so C code uses it too) with background purge threads enabled at startup. glibc malloc kept freed upload buffers resident indefinitely (3 GiB after a 7.8 GB upload test, 14 GiB in production); without background threads jemalloc only purges when something allocates, so an idle server would keep its peak.
+
+The tokio runtime uses at most 16 worker threads (`MAX_WORKER_THREADS`; `TOKIO_WORKER_THREADS` overrides). Heavy work runs on the blocking pool.
+
+### Reader pool
+
+`acquire_reader` takes the first free connection in pool order, so light load reuses a few connections. `spawn_wal_maintenance` closes readers unused for 5 minutes (`close_unused_readers`), freeing their page caches and mmaps. Reader caches are 16 MiB: each reader caches pages separately, and the kernel page cache already holds one shared, reclaimable copy.
+
+### Memory bounds
+
+- Uploads: `PUSH_PERMITS` (4) streamed ingests
+- NAR serves: `NAR_PERMITS` (8) streams; Range requests on uncompressed NARs stream from the requested offset (`get_nar_range`), others are buffered
+- Deltas: `DELTA_PERMITS` (4) across all negotiate requests, each up to two 64 MiB NARs
+- `NegotiateChunks`: `CHUNK_NEGOTIATE_PERMITS` (8) concurrent requests
+- LDM zstd encoders for HTTP NAR responses: `max_ldm_encoders` (default 4, about 40 MiB each); responses without a permit are compressed without LDM
 
 ### GC support
 

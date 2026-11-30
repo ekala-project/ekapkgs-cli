@@ -219,6 +219,21 @@ pub trait StorageBackend: Send + Sync {
         Ok(false)
     }
 
+    /// Store a NAR read from `reader`. Returns false if the backend is
+    /// read-only.
+    ///
+    /// Backends that can ingest as they read override this so an upload
+    /// isn't held in memory. The default reads it all and calls `put_nar`.
+    fn put_nar_from(
+        &self,
+        file_path: &str,
+        reader: &mut dyn std::io::Read,
+    ) -> color_eyre::Result<bool> {
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data)?;
+        self.put_nar(file_path, &data)
+    }
+
     /// Whether this backend supports content-addressed chunk operations.
     fn supports_cas(&self) -> bool {
         false

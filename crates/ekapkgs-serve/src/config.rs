@@ -27,9 +27,11 @@ pub struct ServerConfig {
     /// Client request timeout in seconds. Default: 30.
     #[serde(default = "default_request_timeout")]
     pub client_request_timeout_secs: u64,
-    /// Timeout in seconds for NAR and chunk uploads, which can take minutes:
-    /// they wait for an ingest slot, then transfer and ingest up to 8 GiB.
-    /// Default: 3600.
+    /// Timeout in seconds for uploads (every PUT: NARs, chunks, narinfos).
+    /// A NAR upload can take minutes: it waits for an ingest slot, then
+    /// transfers and ingests up to 8 GiB. A narinfo write waits for the
+    /// store's write lock and completes even after a timeout, so a 408 would
+    /// report a write that succeeded as failed. Default: 3600.
     #[serde(default = "default_upload_request_timeout")]
     pub upload_request_timeout_secs: u64,
     /// Expose /metrics endpoint. Default: true.
@@ -139,7 +141,8 @@ pub struct CompressionConfig {
     /// Zstd window_log parameter. 0 = auto (use cap). Default: 0.
     #[serde(default)]
     pub window_log: u32,
-    /// Maximum concurrent LDM encoders per worker. Default: 16.
+    /// Maximum concurrent LDM encoders across the server (about 40 MiB
+    /// each). Default: 4.
     #[serde(default = "default_max_ldm_encoders")]
     pub max_ldm_encoders: u32,
     /// Zstd level for on-disk chunk storage (CAS). Default: 3.
@@ -164,7 +167,7 @@ impl Default for CompressionConfig {
             level: 3,
             long_distance_matching: true,
             window_log: 0,
-            max_ldm_encoders: 16,
+            max_ldm_encoders: default_max_ldm_encoders(),
             chunk_level: 3,
             compress_chunks: true,
             compress_nars: false,
@@ -180,8 +183,11 @@ fn default_compression_level() -> i32 {
     3
 }
 
+/// Each long-distance-matching encoder holds a 32 MiB window plus tables
+/// (about 40 MiB). Responses without a free permit are still compressed,
+/// just without LDM.
 fn default_max_ldm_encoders() -> u32 {
-    16
+    4
 }
 
 fn default_chunk_level() -> i32 {

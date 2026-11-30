@@ -12,12 +12,14 @@
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ekapkgs_nix::bloom::BloomFilter;
-use ekapkgs_nix::nar::{ChunkReader, NarDirectoryEntry, NarNode, parse_nar, write_nar_streaming};
+use ekapkgs_nix::nar::{
+    ChunkReader, NarDirectoryEntry, NarNode, NarVisitor, parse_nar_stream, write_nar_streaming,
+};
 use ekapkgs_protocol::ekapkgs::v1::{
     B3Digest, CaDirectory, CaDirectoryEntry, CaDirectoryNode, CaFileNode, CaNode, CaSymlinkNode,
     ChunkMeta, MemoryComponent,
@@ -42,6 +44,10 @@ const CHUNK_MAX: u32 = 256 * 1024; // 256 KiB
 
 /// Chunks smaller than this go into pack files instead of their own file.
 const INLINE_THRESHOLD: usize = 1024;
+
+/// Largest buffer `get_nar` reserves from the narinfo's `NarSize`, so bad
+/// metadata can't make it allocate unbounded memory up front.
+const GET_NAR_MAX_RESERVE: u64 = 1024 * 1024 * 1024;
 
 /// Default zstd compression level for on-disk chunk storage.
 ///
@@ -154,15 +160,33 @@ struct LazyReader {
     /// long-running query can be cancelled without taking the slot's lock.
     interrupt: Mutex<Option<rusqlite::InterruptHandle>>,
     db_path: PathBuf,
+    /// When the slot was last locked, in seconds since `epoch`.
+    last_used: AtomicU64,
+    epoch: Instant,
 }
 
 impl LazyReader {
-    fn new(db_path: PathBuf) -> Self {
+    fn new(db_path: PathBuf, epoch: Instant) -> Self {
         Self {
             inner: Mutex::new(None),
             interrupt: Mutex::new(None),
             db_path,
+            last_used: AtomicU64::new(0),
+            epoch,
         }
+    }
+
+    fn touch(&self) {
+        self.last_used
+            .store(self.epoch.elapsed().as_secs(), Ordering::Relaxed);
+    }
+
+    /// Seconds since the slot was last locked.
+    fn idle_secs(&self) -> u64 {
+        self.epoch
+            .elapsed()
+            .as_secs()
+            .saturating_sub(self.last_used.load(Ordering::Relaxed))
     }
 
     /// Open the connection into an empty slot.
@@ -182,6 +206,7 @@ impl LazyReader {
     /// Lock this slot, opening the connection on first use.
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Connection>> {
         let mut guard = self.inner.lock().expect("lazy reader lock");
+        self.touch();
         if guard.is_none() {
             self.open_into(&mut guard);
         }
@@ -191,6 +216,7 @@ impl LazyReader {
     /// Try to lock without blocking.
     fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, Option<Connection>>> {
         let mut guard = self.inner.try_lock().ok()?;
+        self.touch();
         if guard.is_none() {
             self.open_into(&mut guard);
         }
@@ -216,6 +242,24 @@ impl LazyReader {
         let Ok(mut guard) = self.inner.try_lock() else {
             return false;
         };
+        *self.interrupt.lock().expect("reader interrupt lock") = None;
+        *guard = None;
+        true
+    }
+
+    /// Close the connection if it is open and hasn't been used for
+    /// `max_idle_secs`, freeing its page cache and its mmap of the database.
+    /// Returns `true` if it was closed.
+    fn close_if_unused_for(&self, max_idle_secs: u64) -> bool {
+        if self.idle_secs() < max_idle_secs {
+            return false;
+        }
+        let Ok(mut guard) = self.inner.try_lock() else {
+            return false;
+        };
+        if guard.is_none() {
+            return false;
+        }
         *self.interrupt.lock().expect("reader interrupt lock") = None;
         *guard = None;
         true
@@ -257,10 +301,11 @@ pub struct CastoreBackend {
     db: Mutex<Connection>,
     /// Pool of read-only connections for concurrent query serving.
     /// SQLite WAL mode supports unlimited concurrent readers.
-    /// Connections are opened lazily on first use to avoid startup overhead.
+    /// Connections are opened lazily on first use and closed again by
+    /// `spawn_wal_maintenance` once they sit unused, so each open connection
+    /// (page cache plus its own mmap of the database) costs memory only
+    /// while the load needs it.
     read_pool: Vec<LazyReader>,
-    /// Atomic counter for lock-free round-robin reader selection.
-    next_reader: AtomicUsize,
     /// LRU cache for directory blobs to avoid repeated SQLite reads
     /// during CAS tree walks.
     dir_cache: Mutex<DirCache>,
@@ -348,8 +393,9 @@ impl CastoreBackend {
             .unwrap_or(4)
             .clamp(4, 16);
         let mut read_pool = Vec::with_capacity(num_readers);
+        let epoch = Instant::now();
         for _ in 0..num_readers {
-            read_pool.push(LazyReader::new(db_path.clone()));
+            read_pool.push(LazyReader::new(db_path.clone(), epoch));
         }
 
         tracing::info!(
@@ -376,7 +422,6 @@ impl CastoreBackend {
             root,
             db: Mutex::new(conn),
             read_pool,
-            next_reader: AtomicUsize::new(0),
             dir_cache: Mutex::new(DirCache::new(DIR_CACHE_CAPACITY)),
             chunk_bloom: Mutex::new(BloomFilter::new(1024)),
             path_bloom: Mutex::new(BloomFilter::new(1024)),
@@ -665,21 +710,19 @@ impl CastoreBackend {
 
     /// Acquire a read-only connection from the pool.
     ///
-    /// Uses an atomic counter for lock-free round-robin selection,
-    /// avoiding the overhead of hashing thread IDs. Falls back to
-    /// blocking if all connections are busy. Connections are opened
+    /// Takes the first free connection in pool order, so light load keeps
+    /// reusing the same few connections and the rest stay closed (each open
+    /// one holds a page cache and its own mmap of the database). Falls back
+    /// to blocking on the first slot if all are busy. Connections are opened
     /// lazily on first use.
     fn acquire_reader(&self) -> ReaderGuard<'_> {
-        let start = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.read_pool.len();
-        // Try each connection starting from the round-robin index.
-        for i in 0..self.read_pool.len() {
-            let idx = (start + i) % self.read_pool.len();
-            if let Some(guard) = self.read_pool[idx].try_lock() {
+        for reader in &self.read_pool {
+            if let Some(guard) = reader.try_lock() {
                 return ReaderGuard(guard);
             }
         }
-        // All readers busy — block on the starting one.
-        ReaderGuard(self.read_pool[start].lock())
+        // All readers busy — block on the first one.
+        ReaderGuard(self.read_pool[0].lock())
     }
 
     /// Get a chunk by its blake3 digest (as 32 raw bytes).
@@ -840,10 +883,23 @@ impl CastoreBackend {
                     if slept >= INTERVAL {
                         slept = std::time::Duration::ZERO;
                         backend.truncate_wal();
+                        backend.close_unused_readers(INTERVAL.as_secs());
                     }
                 }
             })
             .expect("failed to spawn WAL maintenance thread");
+    }
+
+    /// Close reader connections unused for `max_idle_secs`.
+    fn close_unused_readers(&self, max_idle_secs: u64) {
+        let closed = self
+            .read_pool
+            .iter()
+            .filter(|reader| reader.close_if_unused_for(max_idle_secs))
+            .count();
+        if closed > 0 {
+            tracing::debug!("Closed {closed} idle reader connections");
+        }
     }
 
     /// Try to checkpoint and truncate the WAL. Holds the write lock while it
@@ -1124,12 +1180,17 @@ impl CastoreBackend {
             ),
         ));
 
-        if let Some(rss) = crate::memstats::mapped_file_rss(&self.db_path) {
+        if let Some(mapped) = crate::memstats::mapped_file(&self.db_path) {
             out.push(component(
                 "castore.db mmap (file-backed)",
-                rss,
+                mapped.unique,
                 0,
-                "resident pages of the mmapped database; reclaimable".to_owned(),
+                format!(
+                    "resident pages of the database, counted once across {} mappings ({} counting \
+                     each mapping); reclaimable",
+                    mapped.mappings,
+                    ekapkgs_ui::format::format_bytes(mapped.rss),
+                ),
             ));
         }
 
@@ -1469,39 +1530,6 @@ impl CastoreBackend {
         Ok((compressed, level))
     }
 
-    /// Insert a row into the file_chunks table. Caller must hold a connection.
-    fn insert_file_chunk_row(
-        conn: &Connection,
-        file_digest: &[u8; 32],
-        chunk_index: usize,
-        chunk_digest: &[u8; 32],
-        chunk_size: u64,
-    ) -> color_eyre::Result<()> {
-        conn.execute(
-            "INSERT OR IGNORE INTO file_chunks (file_digest, chunk_index, chunk_digest, \
-             chunk_size) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                file_digest.as_slice(),
-                chunk_index as i64,
-                chunk_digest.as_slice(),
-                chunk_size as i64
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Insert a directory into SQLite. Caller must hold a connection.
-    fn insert_directory(conn: &Connection, dir: &CaDirectory) -> color_eyre::Result<[u8; 32]> {
-        let encoded = dir.encode_to_vec();
-        let hash = blake3::hash(&encoded);
-        let digest = *hash.as_bytes();
-        conn.execute(
-            "INSERT OR IGNORE INTO directories (digest, data) VALUES (?1, ?2)",
-            params![digest.as_slice(), encoded],
-        )?;
-        Ok(digest)
-    }
-
     /// Load a CaDirectory by its digest, checking the LRU cache first.
     ///
     /// On cache miss, reads from SQLite and verifies the blake3 digest
@@ -1543,86 +1571,189 @@ impl CastoreBackend {
         Ok(dir)
     }
 
-    /// Ingest a NarNode tree into CAS, returning the root CaNode.
+    /// Store one chunk of an upload outside any transaction and record the
+    /// row it needs in `rows`, returning its digest.
     ///
-    /// Chunk files and pack records are written outside the transaction
-    /// (idempotent). All DB writes (chunks, file_chunks, directories) use the
-    /// provided connection, which the caller wraps in a transaction and must
-    /// only commit after `self.packs.sync()`.
-    fn ingest_node(&self, conn: &Connection, node: &NarNode) -> color_eyre::Result<CaNode> {
-        match node {
-            NarNode::Regular { executable, data } => {
-                // Chunk the file data using FastCDC.
-                let chunks = fastcdc::v2020::FastCDC::new(data, CHUNK_MIN, CHUNK_AVG, CHUNK_MAX);
-                let mut chunk_digests = Vec::new();
-                let mut total_size = 0u64;
-
-                for chunk in chunks {
-                    let chunk_data = &data[chunk.offset..chunk.offset + chunk.length];
-                    let digest = self.insert_chunk(conn, chunk_data)?;
-                    chunk_digests.push((digest, chunk.length as u64));
-                    total_size += chunk.length as u64;
-                }
-
-                let file_hash = blake3::hash(data);
-                let file_digest = *file_hash.as_bytes();
-
-                // Store chunk metadata in the DB for this file.
-                for (i, (chunk_digest, chunk_size)) in chunk_digests.iter().enumerate() {
-                    Self::insert_file_chunk_row(conn, &file_digest, i, chunk_digest, *chunk_size)?;
-                }
-
-                Ok(CaNode {
-                    node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::File(
-                        CaFileNode {
-                            digest: Some(B3Digest {
-                                digest: file_digest.to_vec(),
-                            }),
-                            size: total_size,
-                            executable: *executable,
-                        },
-                    )),
-                })
-            },
-
-            NarNode::Directory { entries } => {
-                let mut ca_entries = Vec::new();
-                let mut dir_size = 0u64;
-
-                for entry in entries {
-                    let child_node = self.ingest_node(conn, &entry.node)?;
-                    dir_size += 1;
-                    ca_entries.push(CaDirectoryEntry {
-                        name: entry.name.clone(),
-                        node: Some(child_node),
-                    });
-                }
-
-                let ca_dir = CaDirectory {
-                    entries: ca_entries,
-                };
-                let dir_digest = Self::insert_directory(conn, &ca_dir)?;
-
-                Ok(CaNode {
-                    node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Directory(
-                        CaDirectoryNode {
-                            digest: Some(B3Digest {
-                                digest: dir_digest.to_vec(),
-                            }),
-                            size: dir_size,
-                        },
-                    )),
-                })
-            },
-
-            NarNode::Symlink { target } => Ok(CaNode {
-                node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Symlink(
-                    CaSymlinkNode {
-                        target: target.clone(),
-                    },
-                )),
-            }),
+    /// Chunks the store already has are not written again; their rows are
+    /// checked again at commit (`commit_ingest`) in case GC removed them in
+    /// between. A chunk without a row is written fresh, replacing any orphan
+    /// file left by an earlier failed upload.
+    fn stage_chunk(&self, data: &[u8], rows: &mut IngestRows) -> color_eyre::Result<[u8; 32]> {
+        let digest = *blake3::hash(data).as_bytes();
+        if !rows.seen_chunks.insert(digest) {
+            return Ok(digest);
         }
+        if self.has_chunk(&digest)? {
+            rows.existing_chunks.push(digest);
+            return Ok(digest);
+        }
+        let size = data.len() as u64;
+        let chunk = if data.len() < INLINE_THRESHOLD {
+            let (pack_id, offset) = self.packs.append(&digest, data)?;
+            NewChunk {
+                digest,
+                size,
+                zstd_level: None,
+                disk_size: pack::RECORD_OVERHEAD + size,
+                pack: Some((pack_id, offset)),
+            }
+        } else {
+            let (zstd_level, disk_size) = self.write_new_chunk_file(&digest, data)?;
+            NewChunk {
+                digest,
+                size,
+                zstd_level,
+                disk_size,
+                pack: None,
+            }
+        };
+        rows.new_chunks.push(chunk);
+        Ok(digest)
+    }
+
+    /// Write a chunk of at least `INLINE_THRESHOLD` bytes to its own file,
+    /// replacing any file already there, and return its zstd level (`None`
+    /// when stored raw) and disk size.
+    fn write_new_chunk_file(
+        &self,
+        digest: &[u8; 32],
+        data: &[u8],
+    ) -> color_eyre::Result<(Option<i32>, u64)> {
+        let path = self.chunk_path(&hex_encode(digest));
+        let parent = path
+            .parent()
+            .ok_or_else(|| color_eyre::eyre::eyre!("chunk path has no parent"))?;
+        std::fs::create_dir_all(parent)?;
+
+        let compressed = if self.chunk_compression.enabled {
+            let (compressed, level) = self.compress_chunk(data)?;
+            (compressed.len() < data.len()).then_some((compressed, level))
+        } else {
+            None
+        };
+        let (bytes, zstd_level) = match &compressed {
+            Some((c, level)) => (c.as_slice(), Some(*level)),
+            None => (data, None),
+        };
+
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(bytes)?;
+        tmp.persist(&path).map_err(|e| e.error)?;
+        Ok((zstd_level, bytes.len() as u64))
+    }
+
+    /// Insert the rows staged by a streaming ingest and the path's metadata
+    /// in one transaction. Only this part holds the write lock.
+    fn commit_ingest(
+        &self,
+        hash: &str,
+        root_node: &CaNode,
+        rows: &IngestRows,
+        nar_hash: &str,
+        nar_size: u64,
+    ) -> color_eyre::Result<()> {
+        let db = self.db.lock().expect("db lock");
+        let tx = db.unchecked_transaction()?;
+
+        // GC may have evicted a chunk this upload reused after it was looked
+        // up. Its data is gone, so fail and let the client retry.
+        for digest in &rows.existing_chunks {
+            if !chunk_row_exists(&tx, digest)? {
+                color_eyre::eyre::bail!(
+                    "chunk {} was garbage-collected during the upload; retry the upload",
+                    hex_encode(digest)
+                );
+            }
+        }
+
+        {
+            let mut insert_packed = tx.prepare_cached(
+                "INSERT OR IGNORE INTO chunks (digest, size, disk_size, pack_id, pack_offset) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let mut insert_file = tx.prepare_cached(
+                "INSERT OR IGNORE INTO chunks (digest, size, zstd_level, disk_size) VALUES (?1, \
+                 ?2, ?3, ?4)",
+            )?;
+            for c in &rows.new_chunks {
+                match c.pack {
+                    Some((pack_id, offset)) => insert_packed.execute(params![
+                        c.digest.as_slice(),
+                        c.size as i64,
+                        c.disk_size as i64,
+                        pack_id,
+                        offset as i64,
+                    ])?,
+                    None => insert_file.execute(params![
+                        c.digest.as_slice(),
+                        c.size as i64,
+                        c.zstd_level,
+                        c.disk_size as i64,
+                    ])?,
+                };
+            }
+
+            let mut insert_file_chunk = tx.prepare_cached(
+                "INSERT OR IGNORE INTO file_chunks (file_digest, chunk_index, chunk_digest, \
+                 chunk_size) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut insert_path_file = tx.prepare_cached(
+                "INSERT OR IGNORE INTO path_files (path_hash, file_digest) VALUES (?1, ?2)",
+            )?;
+            for (file_digest, chunks) in &rows.files {
+                for (i, (chunk_digest, chunk_size)) in chunks.iter().enumerate() {
+                    insert_file_chunk.execute(params![
+                        file_digest.as_slice(),
+                        i as i64,
+                        chunk_digest.as_slice(),
+                        *chunk_size as i64,
+                    ])?;
+                }
+                // Record which file digests this path references for O(1)
+                // GC eviction.
+                insert_path_file.execute(params![hash, file_digest.as_slice()])?;
+            }
+
+            let mut insert_dir = tx.prepare_cached(
+                "INSERT OR IGNORE INTO directories (digest, data) VALUES (?1, ?2)",
+            )?;
+            for (digest, data) in &rows.directories {
+                insert_dir.execute(params![digest.as_slice(), data])?;
+            }
+        }
+
+        // If metadata already exists (put_narinfo was called first), update it
+        // with the actual root node. Otherwise, store minimal metadata.
+        if let Some(existing) = Self::load_metadata_with_conn(&tx, hash)? {
+            Self::store_metadata_with_conn(&tx, hash, &existing, root_node)?;
+        } else {
+            let placeholder_info = NarInfo {
+                store_path: String::new(),
+                url: format!("nar/{hash}.nar"),
+                compression: "none".to_owned(),
+                file_hash: format!("sha256:{nar_hash}"),
+                file_size: nar_size,
+                nar_hash: format!("sha256:{nar_hash}"),
+                nar_size,
+                references: Vec::new(),
+                deriver: None,
+                signatures: Vec::new(),
+                ca: None,
+            };
+            Self::store_metadata_with_conn(&tx, hash, &placeholder_info, root_node)?;
+        }
+
+        // Pack data must be durable before the rows that point at it.
+        self.packs.sync()?;
+        tx.commit()?;
+        drop(db);
+
+        for c in &rows.new_chunks {
+            self.bloom_insert(&c.digest);
+        }
+        self.path_bloom_insert(hash);
+        self.invalidate_stats_cache();
+        Ok(())
     }
 
     /// Reconstruct a NarNode tree from a CaNode root.
@@ -2234,7 +2365,18 @@ impl StorageBackend for CastoreBackend {
     }
 
     fn get_nar(&self, file_path: &str) -> color_eyre::Result<Option<Vec<u8>>> {
-        let mut buf = Vec::new();
+        // Size the buffer up front: growing it by doubling briefly holds up
+        // to three times the NAR. Compressed output is smaller than
+        // `nar_size`, so only reserve for uncompressed NARs.
+        let filename = file_path.rsplit('/').next().unwrap_or(file_path);
+        let hash = filename.split('.').next().unwrap_or(filename);
+        let capacity = if self.compress_nars {
+            0
+        } else {
+            self.load_metadata(hash)?
+                .map_or(0, |ni| ni.nar_size.min(GET_NAR_MAX_RESERVE) as usize)
+        };
+        let mut buf = Vec::with_capacity(capacity);
         if self.write_nar_to(file_path, &mut buf)? {
             Ok(Some(buf))
         } else {
@@ -2302,59 +2444,37 @@ impl StorageBackend for CastoreBackend {
     }
 
     fn put_nar(&self, file_path: &str, data: &[u8]) -> color_eyre::Result<bool> {
+        self.put_nar_from(file_path, &mut &*data)
+    }
+
+    /// Ingest a NAR as it is read, so memory use doesn't depend on its size.
+    ///
+    /// Files are chunked as they stream in; chunk files and pack records are
+    /// written straight away (idempotent, outside any transaction). Only the
+    /// rows (about 100 bytes per chunk) are kept, and they are inserted in one
+    /// transaction at the end, so the write lock isn't held while chunking,
+    /// compressing or waiting on the network. A failed upload leaves only
+    /// orphan chunk data behind, never inconsistent rows.
+    fn put_nar_from(
+        &self,
+        file_path: &str,
+        reader: &mut dyn std::io::Read,
+    ) -> color_eyre::Result<bool> {
         let filename = file_path.rsplit('/').next().unwrap_or(file_path);
         let hash = filename.split('.').next().unwrap_or(filename);
 
-        // Parse the NAR.
-        let nar_node = parse_nar(data)?;
+        let mut reader = HashingReader::new(reader);
+        let mut ingest = CasIngest {
+            backend: self,
+            rows: IngestRows::default(),
+        };
+        let root_node = parse_nar_stream(&mut reader, &mut ingest)?;
+        // Trailing bytes after the root object are allowed (and hashed, as
+        // they are part of what was uploaded).
+        std::io::copy(&mut reader, &mut std::io::sink())?;
+        let (nar_hash, nar_size) = reader.finish();
 
-        // Ingest into CAS within a single transaction.
-        // Chunk files and pack records are written outside the transaction
-        // (idempotent). All DB rows (chunks, file_chunks, directories, cas_paths, path_files)
-        // are written atomically — a crash mid-ingest leaves only orphan chunk
-        // files on disk, not inconsistent DB state.
-        let db = self.db.lock().expect("db lock");
-        let tx = db.unchecked_transaction()?;
-        let root_node = self.ingest_node(&tx, &nar_node)?;
-
-        // Record which file digests this path references for O(1) GC eviction.
-        let mut file_digests = HashSet::new();
-        Self::collect_file_digests_from_tree(&tx, &root_node, &mut file_digests);
-        for fd in &file_digests {
-            tx.execute(
-                "INSERT OR IGNORE INTO path_files (path_hash, file_digest) VALUES (?1, ?2)",
-                params![hash, fd.as_slice()],
-            )?;
-        }
-
-        // If metadata already exists (put_narinfo was called first), update it
-        // with the actual root node. Otherwise, store minimal metadata.
-        if let Some(existing) = Self::load_metadata_with_conn(&tx, hash)? {
-            Self::store_metadata_with_conn(&tx, hash, &existing, &root_node)?;
-        } else {
-            // Compute nar_hash and nar_size from the data.
-            let nar_hash = sha256_hash(data);
-            let placeholder_info = NarInfo {
-                store_path: String::new(),
-                url: format!("nar/{hash}.nar"),
-                compression: "none".to_owned(),
-                file_hash: format!("sha256:{nar_hash}"),
-                file_size: data.len() as u64,
-                nar_hash: format!("sha256:{nar_hash}"),
-                nar_size: data.len() as u64,
-                references: Vec::new(),
-                deriver: None,
-                signatures: Vec::new(),
-                ca: None,
-            };
-            Self::store_metadata_with_conn(&tx, hash, &placeholder_info, &root_node)?;
-        }
-
-        // Pack data must be durable before the rows that point at it.
-        self.packs.sync()?;
-        tx.commit()?;
-        self.path_bloom_insert(hash);
-        self.invalidate_stats_cache();
+        self.commit_ingest(hash, &root_node, &ingest.rows, &nar_hash, nar_size)?;
         Ok(true)
     }
 
@@ -2484,6 +2604,14 @@ impl StorageBackend for std::sync::Arc<CastoreBackend> {
         (**self).put_nar(file_path, data)
     }
 
+    fn put_nar_from(
+        &self,
+        file_path: &str,
+        reader: &mut dyn std::io::Read,
+    ) -> color_eyre::Result<bool> {
+        (**self).put_nar_from(file_path, reader)
+    }
+
     fn supports_cas(&self) -> bool {
         (**self).supports_cas()
     }
@@ -2508,6 +2636,153 @@ impl StorageBackend for std::sync::Arc<CastoreBackend> {
     }
 }
 
+/// A chunk written by a streaming ingest whose row is inserted at commit.
+struct NewChunk {
+    digest: [u8; 32],
+    size: u64,
+    zstd_level: Option<i32>,
+    disk_size: u64,
+    /// `(pack_id, offset)` for chunks stored in a pack.
+    pack: Option<(u32, u64)>,
+}
+
+/// Rows staged by a streaming ingest (`put_nar_from`), inserted in one
+/// transaction by `commit_ingest`.
+#[derive(Default)]
+struct IngestRows {
+    /// Chunks already in this ingest, so each is staged once.
+    seen_chunks: HashSet<[u8; 32]>,
+    /// Chunks the store already had; re-checked at commit.
+    existing_chunks: Vec<[u8; 32]>,
+    /// Chunks written by this ingest.
+    new_chunks: Vec<NewChunk>,
+    /// Each distinct file digest with its ordered `(chunk, size)` list.
+    files: FileChunkMap,
+    seen_files: HashSet<[u8; 32]>,
+    /// Serialized `CaDirectory` blobs by digest.
+    directories: Vec<([u8; 32], Vec<u8>)>,
+}
+
+/// Builds the CAS tree for a NAR as `parse_nar_stream` reads it.
+struct CasIngest<'a> {
+    backend: &'a CastoreBackend,
+    rows: IngestRows,
+}
+
+impl NarVisitor for CasIngest<'_> {
+    type Node = CaNode;
+
+    fn regular(
+        &mut self,
+        executable: bool,
+        _len: u64,
+        contents: &mut dyn std::io::Read,
+    ) -> color_eyre::Result<CaNode> {
+        // StreamCDC cuts at the same points as `FastCDC` over the whole
+        // file, so chunks still dedupe against data ingested in memory.
+        let mut file_hasher = blake3::Hasher::new();
+        let mut chunks = Vec::new();
+        let mut total_size = 0u64;
+        for chunk in fastcdc::v2020::StreamCDC::new(contents, CHUNK_MIN, CHUNK_AVG, CHUNK_MAX) {
+            let chunk = chunk.map_err(|e| color_eyre::eyre::eyre!("reading NAR contents: {e}"))?;
+            file_hasher.update(&chunk.data);
+            let digest = self.backend.stage_chunk(&chunk.data, &mut self.rows)?;
+            chunks.push((digest, chunk.length as u64));
+            total_size += chunk.length as u64;
+        }
+
+        let file_digest = *file_hasher.finalize().as_bytes();
+        if self.rows.seen_files.insert(file_digest) {
+            self.rows.files.push((file_digest, chunks));
+        }
+
+        Ok(CaNode {
+            node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::File(
+                CaFileNode {
+                    digest: Some(B3Digest {
+                        digest: file_digest.to_vec(),
+                    }),
+                    size: total_size,
+                    executable,
+                },
+            )),
+        })
+    }
+
+    fn symlink(&mut self, target: String) -> color_eyre::Result<CaNode> {
+        Ok(CaNode {
+            node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Symlink(
+                CaSymlinkNode { target },
+            )),
+        })
+    }
+
+    fn directory(&mut self, entries: Vec<(String, CaNode)>) -> color_eyre::Result<CaNode> {
+        let dir_size = entries.len() as u64;
+        let ca_dir = CaDirectory {
+            entries: entries
+                .into_iter()
+                .map(|(name, node)| CaDirectoryEntry {
+                    name,
+                    node: Some(node),
+                })
+                .collect(),
+        };
+        let encoded = ca_dir.encode_to_vec();
+        let digest = *blake3::hash(&encoded).as_bytes();
+        self.rows.directories.push((digest, encoded));
+        Ok(CaNode {
+            node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Directory(
+                CaDirectoryNode {
+                    digest: Some(B3Digest {
+                        digest: digest.to_vec(),
+                    }),
+                    size: dir_size,
+                },
+            )),
+        })
+    }
+}
+
+/// A reader that computes the sha256 and length of everything read through
+/// it, for the placeholder narinfo of a NAR uploaded without one.
+struct HashingReader<'a> {
+    inner: &'a mut dyn std::io::Read,
+    hasher: sha2::Sha256,
+    len: u64,
+}
+
+impl<'a> HashingReader<'a> {
+    fn new(inner: &'a mut dyn std::io::Read) -> Self {
+        use sha2::Digest;
+        Self {
+            inner,
+            hasher: sha2::Sha256::new(),
+            len: 0,
+        }
+    }
+
+    /// The hex sha256 and the length.
+    fn finish(self) -> (String, u64) {
+        use sha2::Digest;
+        let digest = self.hasher.finalize();
+        (
+            digest.iter().map(|b| format!("{b:02x}")).collect(),
+            self.len,
+        )
+    }
+}
+
+impl std::io::Read for HashingReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.len += n as u64;
+        Ok(n)
+    }
+}
+
 // --- Database helpers ---
 
 /// Open a read-only database connection for the reader pool.
@@ -2521,7 +2796,7 @@ fn open_db_reader(path: &Path) -> color_eyre::Result<Connection> {
     )?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;PRAGMA busy_timeout=5000;PRAGMA query_only=ON;PRAGMA \
-         cache_size=-131072;PRAGMA mmap_size=1073741824;PRAGMA synchronous=NORMAL",
+         cache_size=-16384;PRAGMA mmap_size=1073741824;PRAGMA synchronous=NORMAL",
     )?;
     Ok(conn)
 }
@@ -2611,8 +2886,12 @@ const WRITER_PRAGMAS: &str = "PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PR
 /// Page cache limit set by `WRITER_PRAGMAS` (`cache_size=-65536`).
 const WRITER_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Page cache limit set by `open_db_reader` (`cache_size=-131072`).
-const READER_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+/// Page cache limit set by `open_db_reader` (`cache_size=-16384`).
+///
+/// Kept small: every reader caches pages separately, so the same hot pages
+/// were held up to 16 times, while the kernel's page cache already keeps one
+/// shared, reclaimable copy that a cache miss reads from.
+const READER_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The page cache limit of `conn` in bytes, from `PRAGMA cache_size`
 /// (negative values are KiB, positive values are pages).
@@ -3754,12 +4033,6 @@ fn hex_encode(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn sha256_hash(data: &[u8]) -> String {
-    use sha2::Digest;
-    let hash = sha2::Sha256::digest(data);
-    hash.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use ekapkgs_nix::nar::write_nar;
@@ -4783,5 +5056,157 @@ mod tests {
         // NAR should still roundtrip correctly.
         let retrieved = backend.get_nar("nar/small1.nar").unwrap().unwrap();
         assert_eq!(nar_data, retrieved);
+    }
+
+    /// Pseudo-random bytes (xorshift), so FastCDC finds content-defined cut
+    /// points instead of cutting everything at the maximum size.
+    fn random_data(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    /// Yields at most `n` bytes per read, like a slow network body.
+    struct TrickleReader<'a> {
+        data: &'a [u8],
+        n: usize,
+    }
+
+    impl std::io::Read for TrickleReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.n.min(buf.len()).min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn stream_chunking_matches_in_memory_fastcdc() {
+        let data = random_data(7, 3 * 1024 * 1024 + 12345);
+        let in_memory: Vec<(u64, usize)> =
+            fastcdc::v2020::FastCDC::new(&data, CHUNK_MIN, CHUNK_AVG, CHUNK_MAX)
+                .map(|c| (c.offset as u64, c.length))
+                .collect();
+        let mut reader = TrickleReader {
+            data: &data,
+            n: 4093,
+        };
+        let streamed: Vec<(u64, usize)> =
+            fastcdc::v2020::StreamCDC::new(&mut reader, CHUNK_MIN, CHUNK_AVG, CHUNK_MAX)
+                .map(|c| {
+                    let c = c.unwrap();
+                    (c.offset, c.length)
+                })
+                .collect();
+        assert!(in_memory.len() > 10);
+        assert_eq!(streamed, in_memory);
+    }
+
+    #[test]
+    fn put_nar_from_trickled_reader_matches_put_nar() {
+        let node = NarNode::Directory {
+            entries: vec![
+                NarDirectoryEntry {
+                    name: "big".to_owned(),
+                    node: NarNode::Regular {
+                        executable: false,
+                        data: random_data(3, 1024 * 1024),
+                    },
+                },
+                NarDirectoryEntry {
+                    name: "small".to_owned(),
+                    node: NarNode::Regular {
+                        executable: true,
+                        data: b"tiny".to_vec(),
+                    },
+                },
+            ],
+        };
+        let nar = write_nar(&node);
+
+        let (_d1, a) = setup_backend();
+        a.put_nar("nar/aaaa.nar", &nar).unwrap();
+        let (_d2, b) = setup_backend();
+        b.put_nar_from("nar/aaaa.nar", &mut TrickleReader { data: &nar, n: 3 })
+            .unwrap();
+
+        assert_eq!(
+            a.get_root_node("aaaa").unwrap(),
+            b.get_root_node("aaaa").unwrap()
+        );
+        assert_eq!(b.get_nar("nar/aaaa.nar").unwrap().unwrap(), nar);
+        let ni = b.get_narinfo("aaaa").unwrap().unwrap();
+        assert_eq!(ni.nar_size, nar.len() as u64);
+        assert_eq!(
+            ni.nar_hash,
+            format!("sha256:{}", {
+                use sha2::Digest;
+                sha2::Sha256::digest(&nar)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            })
+        );
+    }
+
+    #[test]
+    fn truncated_upload_stores_nothing() {
+        let (_dir, backend) = setup_backend();
+        let nar = write_nar(&NarNode::Regular {
+            executable: false,
+            data: random_data(5, 200_000),
+        });
+        assert!(
+            backend
+                .put_nar("nar/trunc.nar", &nar[..nar.len() / 2])
+                .is_err()
+        );
+        assert!(!backend.has_narinfo("trunc").unwrap());
+        assert_eq!(backend.total_paths().unwrap(), 0);
+    }
+
+    #[test]
+    fn commit_fails_when_reused_chunk_was_collected() {
+        let (_dir, backend) = setup_backend();
+        let rows = IngestRows {
+            existing_chunks: vec![[9u8; 32]],
+            ..IngestRows::default()
+        };
+        let root = CaNode { node: None };
+        let err = backend
+            .commit_ingest("gone", &root, &rows, "00", 0)
+            .unwrap_err();
+        assert!(err.to_string().contains("garbage-collected"), "{err}");
+        assert!(!backend.has_narinfo("gone").unwrap());
+    }
+
+    #[test]
+    fn orphan_chunk_file_is_rewritten() {
+        let (_dir, backend) = setup_backend();
+        // Under CHUNK_MIN, so the file is a single chunk file.
+        let data = random_data(11, 8_000);
+        let digest = *blake3::hash(&data).as_bytes();
+        // An orphan left by a failed upload: a file with no row, holding
+        // garbage.
+        let path = backend.chunk_path(&hex_encode(&digest));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"garbage").unwrap();
+
+        let nar = write_nar(&NarNode::Regular {
+            executable: false,
+            data: data.clone(),
+        });
+        backend.put_nar("nar/orphan.nar", &nar).unwrap();
+        assert_eq!(
+            backend.get_chunk_by_digest(&digest).unwrap().unwrap(),
+            data.as_slice()
+        );
     }
 }

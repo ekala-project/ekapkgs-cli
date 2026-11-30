@@ -82,6 +82,8 @@ fuser = "0.15"
 
 sd-notify = "0.4"
 listenfd = "1"
+tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms", "background_threads_runtime_support"] }
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }
 
 aws-sdk-s3 = "1"
 aws-config = { version = "1", features = ["behavior-version-latest"] }
@@ -110,3 +112,8 @@ module_name_repetitions = "allow"
 lto = "fat"
 opt-level = 3
 strip = true
+
+# jemalloc's configure builds with -Werror, and the Nix gcc wrapper's
+# _FORTIFY_SOURCE warns at -O0, so debug builds fail without optimization.
+[profile.dev.package.tikv-jemalloc-sys]
+opt-level = 1

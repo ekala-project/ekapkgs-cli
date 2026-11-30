@@ -1774,8 +1774,8 @@ async fn test_castore_stream_nars_directory() {
     let base = server.base_url();
 
     let nar_data = build_dir_test_nar(&[
-        ("bin/hello", b"#!/bin/sh\necho hello\n"),
-        ("lib/libfoo.so", b"fake shared library data"),
+        ("hello", b"#!/bin/sh\necho hello\n"),
+        ("libfoo.so", b"fake shared library data"),
     ]);
     push_nar_to_castore(
         &client,

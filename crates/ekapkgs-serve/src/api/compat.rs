@@ -6,6 +6,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::AppState;
+use crate::storage::ChannelWriter;
 
 /// GET /health
 pub async fn health() -> impl IntoResponse {
@@ -535,9 +536,10 @@ fn not_found_response() -> Response {
 
 /// GET /nar/{file}
 ///
-/// Streams NAR data directly from storage to the client. Only one file's
-/// worth of data is in memory at a time (for CAS backends). Range
-/// requests fall back to buffered reads since they are uncommon.
+/// Streams NAR data directly from storage to the client. Only one chunk's
+/// worth of data is in memory at a time (for CAS backends). Range requests
+/// on uncompressed NARs are streamed too, skipping to the requested bytes;
+/// other Range requests fall back to buffered reads.
 pub async fn get_nar(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -578,9 +580,8 @@ pub async fn get_nar(
         return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down").into_response();
     };
 
-    // Range requests need the full data for slicing — fall back to buffered.
     if has_range {
-        return get_nar_buffered(state, headers, file, nar_path, content_type, permit).await;
+        return get_nar_range(state, headers, file, nar_path, content_type, permit).await;
     }
 
     // Stream the NAR through a channel so only one file's worth of data is
@@ -616,7 +617,19 @@ pub async fn get_nar(
 
     state.metrics.nar_downloads_total.inc();
 
-    // Convert the sync receiver into an async stream for axum.
+    let body = channel_body(chunk_rx);
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "max-age=31536000")
+        .body(body)
+        .unwrap()
+        .into_response()
+}
+
+/// Turn the receiving end of a `ChannelWriter` into a streaming body.
+fn channel_body(chunk_rx: std::sync::mpsc::Receiver<Vec<u8>>) -> axum::body::Body {
     let stream = futures::stream::unfold(chunk_rx, |rx| async move {
         // Yield to the runtime so the blocking writer can make progress.
         let result = tokio::task::spawn_blocking(move || match rx.recv() {
@@ -629,13 +642,109 @@ pub async fn get_nar(
 
         result.map(|(chunk, rx)| (Ok::<_, std::io::Error>(chunk), rx))
     });
-    let body = axum::body::Body::from_stream(stream);
+    axum::body::Body::from_stream(stream)
+}
+
+/// `Write` adapter that drops the first `skip` bytes, passes the next
+/// `remaining` through, and then fails so the NAR writer stops early.
+struct RangeWriter<W> {
+    inner: W,
+    skip: u64,
+    remaining: u64,
+}
+
+impl<W: std::io::Write> std::io::Write for RangeWriter<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(std::io::Error::other("range complete"));
+        }
+        let skipped = self.skip.min(data.len() as u64) as usize;
+        self.skip -= skipped as u64;
+        let rest = &data[skipped..];
+        let take = self.remaining.min(rest.len() as u64) as usize;
+        self.inner.write_all(&rest[..take])?;
+        self.remaining -= take as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Range request for a NAR. Uncompressed NARs have a known length
+/// (`NarSize`), so the range is streamed by regenerating the NAR and
+/// skipping to it. Anything else falls back to `get_nar_buffered`.
+async fn get_nar_range(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    file: String,
+    nar_path: String,
+    content_type: &str,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Response {
+    let hash = file.split('.').next().unwrap_or(&file).to_owned();
+    let st = Arc::clone(&state);
+    let lookup_hash = hash.clone();
+    let narinfo = tokio::task::spawn_blocking(move || st.storage.get_narinfo(&lookup_hash))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+    let total = narinfo
+        .filter(|ni| ni.compression == "none" && file.ends_with(".nar") && ni.nar_size > 0)
+        .map(|ni| ni.nar_size);
+    let range = total.and_then(|total| {
+        let header = headers.get(header::RANGE)?.to_str().ok()?;
+        let (start, end) = parse_range_header(header, usize::try_from(total).ok()?)?;
+        Some((start as u64, end as u64, total))
+    });
+    let Some((start, end, total)) = range else {
+        return get_nar_buffered(state, headers, file, nar_path, content_type, permit).await;
+    };
+
+    const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+    let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    let st = Arc::clone(&state);
+    let file_clone = file.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut writer = RangeWriter {
+            inner: ChannelWriter::new(STREAM_CHUNK_SIZE, chunk_tx),
+            skip: start,
+            remaining: end - start + 1,
+        };
+        let result = st.storage.write_nar_to(&nar_path, &mut writer);
+        // Stopping early once the range is sent shows up as an error.
+        if writer.remaining > 0
+            && let Err(e) = result
+        {
+            tracing::error!("NAR range streaming failed for {file_clone}: {e}");
+            return;
+        }
+        let _ = writer.inner.flush_final();
+    });
+
+    if let Some(ref tracker) = state.gc_tracker {
+        tracker.record_access(&hash);
+    }
+    state.metrics.nar_downloads_total.inc();
+    state
+        .metrics
+        .nar_download_bytes_total
+        .inc_by(end - start + 1);
 
     Response::builder()
-        .status(StatusCode::OK)
+        .status(StatusCode::PARTIAL_CONTENT)
         .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, end - start + 1)
+        .header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total}"),
+        )
+        .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, "max-age=31536000")
-        .body(body)
+        .body(channel_body(chunk_rx))
         .unwrap()
         .into_response()
 }
@@ -743,6 +852,28 @@ fn parse_range_header(header: &str, total: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_writer_passes_only_the_range() {
+        use std::io::Write;
+        let data: Vec<u8> = (0..=255u8).collect();
+        let mut w = RangeWriter {
+            inner: Vec::new(),
+            skip: 10,
+            remaining: 100,
+        };
+        // Uneven writes that straddle both boundaries.
+        let mut result = Ok(());
+        for piece in data.chunks(7) {
+            result = w.write_all(piece);
+            if result.is_err() {
+                break;
+            }
+        }
+        assert!(result.is_err(), "writer should stop after the range");
+        assert_eq!(w.remaining, 0);
+        assert_eq!(w.inner, data[10..110]);
+    }
 
     #[test]
     fn parse_range_from_start() {

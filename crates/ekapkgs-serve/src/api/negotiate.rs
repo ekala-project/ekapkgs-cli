@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use ekapkgs_protocol::ekapkgs::v1::cache_service_server::CacheService;
 use ekapkgs_protocol::ekapkgs::v1::{
-    B3Digest, CaDirectoryData, CaPathMapping, CacheHistoryRequest, CacheHistoryResponse,
-    CacheHistorySnapshot, CacheStatusRequest, CacheStatusResponse, ChunkDownload, ChunkMeta,
-    ChunkNegotiateRequest, ChunkNegotiateResponse, Compression, DownloadBatch, DownloadPlan,
-    FileChunkMapping, MemoryStats, NarChunk, NegotiateRequest, NegotiateResponse,
-    PathManifestEntry, PushNegotiateRequest, PushNegotiateResponse, StreamNarsRequest,
+    AllocatorStats, B3Digest, CaDirectoryData, CaPathMapping, CacheHistoryRequest,
+    CacheHistoryResponse, CacheHistorySnapshot, CacheStatusRequest, CacheStatusResponse,
+    ChunkDownload, ChunkMeta, ChunkNegotiateRequest, ChunkNegotiateResponse, Compression,
+    DownloadBatch, DownloadPlan, FileChunkMapping, MemoryStats, NarChunk, NegotiateRequest,
+    NegotiateResponse, PathManifestEntry, PushNegotiateRequest, PushNegotiateResponse,
+    StreamNarsRequest,
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -257,6 +258,11 @@ impl CacheService for NegotiateService {
                 "too many have_chunks entries (max {MAX_HAVE_CHUNKS})"
             )));
         }
+
+        // Bound how many requests build their have-set and response at once.
+        let Ok(_permit) = self.state.chunk_negotiate_semaphore.acquire().await else {
+            return Err(Status::unavailable("server shutting down"));
+        };
 
         // Build the chunk membership check from either bloom filter or flat list.
         let have_check = if !req.have_chunks_bloom.is_empty() {
@@ -710,18 +716,20 @@ fn memory_stats(state: &AppState) -> MemoryStats {
         ),
     ));
 
-    // In-flight transfers hold whole NARs in memory, but their sizes aren't
-    // tracked, so only the counts are reported.
-    for (name, sem, total) in [
+    // Downloads and uploads are streamed, so each in-flight transfer holds
+    // only a few buffers. Their sizes aren't tracked; only counts are shown.
+    for (name, sem, total, each) in [
         (
             "in-flight NAR serves",
             &state.nar_semaphore,
             crate::NAR_PERMITS,
+            "streamed, under 1 MiB each",
         ),
         (
             "in-flight uploads",
             &state.push_semaphore,
             crate::PUSH_PERMITS,
+            "streamed, a few MiB each",
         ),
     ] {
         let in_use = total.saturating_sub(sem.available_permits()) as u64;
@@ -729,9 +737,18 @@ fn memory_stats(state: &AppState) -> MemoryStats {
             name,
             0,
             in_use,
-            format!("{in_use} of {total} in use; each may hold a full NAR"),
+            format!("{in_use} of {total} in use; {each}"),
         ));
     }
+
+    let allocator = crate::memstats::AllocatorMemory::read().map(|a| AllocatorStats {
+        name: "jemalloc".to_owned(),
+        allocated_bytes: a.allocated,
+        active_bytes: a.active,
+        metadata_bytes: a.metadata,
+        resident_bytes: a.resident,
+        retained_bytes: a.retained,
+    });
 
     MemoryStats {
         rss_bytes: process.rss,
@@ -739,6 +756,7 @@ fn memory_stats(state: &AppState) -> MemoryStats {
         rss_file_bytes: process.rss_file,
         peak_rss_bytes: process.peak_rss,
         components,
+        allocator,
     }
 }
 
@@ -897,10 +915,6 @@ const MAX_DELTAS_PER_REQUEST: usize = 32;
 /// skipping large NARs prevents OOM from packages like chromium.
 const DELTA_MAX_NAR_SIZE: u64 = 64 * 1024 * 1024;
 
-/// Maximum number of concurrent delta computations. Each holds up to
-/// 2 * `DELTA_MAX_NAR_SIZE` in memory, so 4 concurrent = ~512 MiB worst case.
-const DELTA_CONCURRENT: usize = 4;
-
 /// Result of a single delta computation task.
 struct DeltaResult {
     /// Index into the `available` slice for this entry.
@@ -1007,9 +1021,10 @@ async fn compute_deltas(
         return;
     }
 
-    // Compute deltas in parallel using spawn_blocking, gated by a semaphore
-    // to limit concurrent memory usage from NAR loading + compression.
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(DELTA_CONCURRENT));
+    // Compute deltas in parallel using spawn_blocking, gated by the
+    // server-wide delta semaphore so concurrent negotiate requests share the
+    // same memory budget. Candidates that find no free permit are skipped.
+    let semaphore = Arc::clone(&state.delta_semaphore);
     let mut handles = Vec::with_capacity(candidates.len());
 
     for candidate in candidates {

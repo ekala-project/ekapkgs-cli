@@ -160,6 +160,87 @@ pub async fn put_narinfo(
 /// Largest NAR accepted by `PUT /nar/{file}`.
 pub const NAR_BODY_LIMIT: usize = 8 * 1024 * 1024 * 1024;
 
+/// Body frames buffered between the HTTP connection and the ingest. Frames
+/// are at most a few hundred KiB, so this bounds an upload's buffered data
+/// to a few MiB.
+const UPLOAD_CHANNEL_FRAMES: usize = 8;
+
+/// Why an upload body couldn't be read in full.
+enum BodyError {
+    TooLarge,
+    Read(String),
+}
+
+/// Forward the body's data frames to `tx` until it ends, the ingest stops
+/// reading (receiver dropped), or it exceeds `NAR_BODY_LIMIT`. Errors are
+/// also sent down the channel so the ingest stops. Returns the bytes read.
+async fn pump_body(
+    body: axum::body::Body,
+    tx: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>,
+) -> Result<u64, BodyError> {
+    use http_body_util::BodyExt;
+
+    let mut body = body;
+    let mut total = 0u64;
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = tx.send(Err(std::io::Error::other(msg.clone()))).await;
+                return Err(BodyError::Read(msg));
+            },
+        };
+        let Ok(data) = frame.into_data() else {
+            continue; // trailers
+        };
+        total += data.len() as u64;
+        if total > NAR_BODY_LIMIT as u64 {
+            let _ = tx
+                .send(Err(std::io::Error::other("NAR exceeds the size limit")))
+                .await;
+            return Err(BodyError::TooLarge);
+        }
+        if tx.send(Ok(data)).await.is_err() {
+            // The ingest stopped early (e.g. invalid NAR); its error is
+            // reported instead.
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Blocking `Read` over body frames sent by `pump_body`.
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>,
+    current: Bytes,
+}
+
+impl ChannelReader {
+    fn new(rx: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>) -> Self {
+        Self {
+            rx,
+            current: Bytes::new(),
+        }
+    }
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.current.is_empty() {
+            match self.rx.blocking_recv() {
+                Some(Ok(data)) => self.current = data,
+                Some(Err(e)) => return Err(e),
+                None => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.current.len());
+        buf[..n].copy_from_slice(&self.current[..n]);
+        bytes::Buf::advance(&mut self.current, n);
+        Ok(n)
+    }
+}
+
 /// PUT /nar/{file}
 pub async fn put_nar(
     State(state): State<Arc<AppState>>,
@@ -182,40 +263,42 @@ pub async fn put_nar(
         return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down").into_response();
     };
 
-    let body = match axum::body::to_bytes(body, NAR_BODY_LIMIT).await {
-        Ok(body) => body,
-        Err(e) => {
-            // to_bytes reports an over-limit body as a length-limit error in
-            // its source chain.
-            let too_large = std::error::Error::source(&e)
-                .is_some_and(<dyn std::error::Error>::is::<http_body_util::LengthLimitError>);
-            if too_large {
-                return (StatusCode::PAYLOAD_TOO_LARGE, "NAR too large").into_response();
-            }
+    let nar_path = format!("nar/{file}");
+
+    // Stream the body into the ingest instead of collecting it: the ingest
+    // chunks and stores files as they arrive, so an upload holds a few
+    // frames in memory rather than the whole NAR (twice, once parsed).
+    // Ingest runs on the blocking pool: it does file I/O and compression,
+    // and on an async worker it would stall that worker for the whole upload.
+    let (tx, rx) = tokio::sync::mpsc::channel(UPLOAD_CHANNEL_FRAMES);
+    let st = Arc::clone(&state);
+    let ingest = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut reader = ChannelReader::new(rx);
+        st.storage.put_nar_from(&nar_path, &mut reader)
+    });
+    let pumped = pump_body(body, tx).await;
+    let result = ingest
+        .await
+        .unwrap_or_else(|e| Err(color_eyre::eyre::eyre!("spawn_blocking join: {e}")));
+
+    // A body error explains an ingest failure better than the ingest's own
+    // "unexpected end of NAR".
+    let nar_bytes = match pumped {
+        Ok(n) => n,
+        Err(BodyError::TooLarge) => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "NAR too large").into_response();
+        },
+        Err(BodyError::Read(e)) => {
             tracing::debug!("failed to read NAR body for {file}: {e}");
             return (StatusCode::BAD_REQUEST, "failed to read request body").into_response();
         },
     };
 
-    let nar_path = format!("nar/{file}");
-
-    // Ingest parses, chunks, compresses and writes the whole NAR while holding
-    // the castore write lock. Run it on the blocking pool: on an async worker
-    // it stalls that worker for the whole ingest, and enough concurrent
-    // uploads stall every worker, including the one accepting connections.
-    let st = Arc::clone(&state);
-    let ingest_body = body.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        st.storage.put_nar(&nar_path, &ingest_body)
-    })
-    .await
-    .unwrap_or_else(|e| Err(color_eyre::eyre::eyre!("spawn_blocking join: {e}")));
-
     match result {
         Ok(true) => {
             state.metrics.push_nar_total.inc();
-            state.metrics.push_nar_bytes_total.inc_by(body.len() as u64);
+            state.metrics.push_nar_bytes_total.inc_by(nar_bytes);
             if let Some(ref tracker) = state.gc_tracker {
                 let hash = file.split('.').next().unwrap_or(&file);
                 tracker.record_access(hash);

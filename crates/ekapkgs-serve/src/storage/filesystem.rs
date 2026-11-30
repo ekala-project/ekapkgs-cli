@@ -112,4 +112,26 @@ impl StorageBackend for FilesystemBackend {
         std::fs::write(path, data)?;
         Ok(true)
     }
+
+    /// Stream the NAR into a temporary file next to its destination and
+    /// rename it into place, so the upload isn't held in memory and a
+    /// failed one leaves no partial NAR behind.
+    fn put_nar_from(
+        &self,
+        file_path: &str,
+        reader: &mut dyn std::io::Read,
+    ) -> color_eyre::Result<bool> {
+        let Some(path) = self.safe_join(file_path) else {
+            tracing::warn!("Rejected NAR write path traversal attempt: {file_path}");
+            return Err(color_eyre::eyre::eyre!("invalid NAR path"));
+        };
+        let parent = path
+            .parent()
+            .ok_or_else(|| color_eyre::eyre::eyre!("invalid NAR path"))?;
+        std::fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        std::io::copy(reader, &mut tmp)?;
+        tmp.persist(&path).map_err(|e| e.error)?;
+        Ok(true)
+    }
 }

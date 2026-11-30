@@ -111,6 +111,18 @@
 
 ### Server
 
+- Much lower server memory use (measured with 8 NARs, 7.8 GB, uploaded 4 at a time: peak RSS 10.4 GiB → 84 MiB, idle 3.0 GiB → 60 MiB)
+  - NAR uploads are streamed into the castore: files are chunked and stored as they arrive and only row metadata is kept until one short commit, instead of holding the whole NAR twice. The write lock is held only for that commit
+  - Uses jemalloc with background purge threads; glibc malloc never returned freed upload buffers to the kernel
+  - SQLite reader page caches are 16 MiB instead of 128 MiB, and readers unused for 5 minutes are closed
+  - At most 16 tokio worker threads by default instead of one per core (`TOKIO_WORKER_THREADS` overrides)
+  - Range requests for uncompressed NARs are streamed instead of loading the whole NAR
+  - Delta computations share one server-wide limit, `NegotiateChunks` requests are limited to 8 at a time, and `max_ldm_encoders` defaults to 4
+  - Uploaded NARs with invalid entry names (empty, `.`, `..`, containing `/` or NUL) are rejected
+- `cache status` memory report is accurate
+  - Shows jemalloc's live heap, page and metadata bytes
+  - The mmapped database is counted once instead of once per connection (it showed 7.2 GiB for at most 1 GiB of pages)
+  - Without allocator stats, shows how much anonymous memory the listed components don't explain
 - Threshold signing requiring k-of-n independent certificate signatures
 - Prometheus metrics endpoint for server observability
 - S3-compatible object storage backend

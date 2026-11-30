@@ -48,6 +48,10 @@ sd-notify.workspace = true
 listenfd.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator.workspace = true
+tikv-jemalloc-ctl.workspace = true
+
 [features]
 s3 = ["dep:aws-sdk-s3", "dep:aws-config"]
 

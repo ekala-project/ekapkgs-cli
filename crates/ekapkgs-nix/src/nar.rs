@@ -214,6 +214,198 @@ fn parse_symlink(reader: &mut NarReader<'_>) -> color_eyre::Result<NarNode> {
     Ok(NarNode::Symlink { target })
 }
 
+// --- Streaming parsing ---
+
+/// Longest string accepted for NAR tokens, entry names and symlink targets
+/// by [`parse_nar_stream`]. File contents are streamed and not limited.
+const MAX_NAR_STRING: u64 = 64 * 1024;
+
+/// Deepest directory nesting accepted by [`parse_nar_stream`], so a hostile
+/// NAR can't overflow the stack.
+const MAX_NAR_DEPTH: usize = 256;
+
+/// Callbacks for [`parse_nar_stream`], which builds a tree of `Self::Node`
+/// bottom-up without holding file contents in memory.
+pub trait NarVisitor {
+    type Node;
+
+    /// A regular file of `len` bytes. `contents` yields exactly those bytes;
+    /// anything the visitor doesn't read is skipped.
+    fn regular(
+        &mut self,
+        executable: bool,
+        len: u64,
+        contents: &mut dyn std::io::Read,
+    ) -> color_eyre::Result<Self::Node>;
+
+    /// A symlink.
+    fn symlink(&mut self, target: String) -> color_eyre::Result<Self::Node>;
+
+    /// A directory, called after all of its entries, in NAR order.
+    fn directory(&mut self, entries: Vec<(String, Self::Node)>) -> color_eyre::Result<Self::Node>;
+}
+
+/// Parse a NAR from `reader`, calling `visitor` for each node, and return
+/// the root node. Bytes after the root object are left unread.
+///
+/// Only one file's chunk of contents is in flight at a time, so memory use
+/// doesn't depend on the NAR's size. Rejects entry names that are empty,
+/// `.`, `..`, or contain `/` or NUL.
+pub fn parse_nar_stream<R: std::io::Read, V: NarVisitor>(
+    reader: &mut R,
+    visitor: &mut V,
+) -> color_eyre::Result<V::Node> {
+    let mut r = StreamReader { inner: reader };
+    r.expect_str("nix-archive-1")?;
+    stream_obj(&mut r, visitor, 0)
+}
+
+struct StreamReader<'r, R> {
+    inner: &'r mut R,
+}
+
+impl<R: std::io::Read> StreamReader<'_, R> {
+    fn read_u64(&mut self) -> color_eyre::Result<u64> {
+        let mut buf = [0u8; 8];
+        self.inner
+            .read_exact(&mut buf)
+            .map_err(|e| color_eyre::eyre::eyre!("unexpected end of NAR: {e}"))?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    /// Skip the zero padding after a string of `len` bytes.
+    fn skip_padding(&mut self, len: u64) -> color_eyre::Result<()> {
+        let pad = ((8 - (len % 8)) % 8) as usize;
+        let mut buf = [0u8; 8];
+        self.inner
+            .read_exact(&mut buf[..pad])
+            .map_err(|e| color_eyre::eyre::eyre!("unexpected end of NAR: {e}"))?;
+        ensure!(buf[..pad].iter().all(|&b| b == 0), "non-zero NAR padding");
+        Ok(())
+    }
+
+    /// Read a short string (token, name or symlink target).
+    fn read_bytes(&mut self) -> color_eyre::Result<Vec<u8>> {
+        let len = self.read_u64()?;
+        ensure!(
+            len <= MAX_NAR_STRING,
+            "NAR string of {len} bytes exceeds the {MAX_NAR_STRING}-byte limit"
+        );
+        let mut buf = vec![0u8; len as usize];
+        self.inner
+            .read_exact(&mut buf)
+            .map_err(|e| color_eyre::eyre::eyre!("unexpected end of NAR: {e}"))?;
+        self.skip_padding(len)?;
+        Ok(buf)
+    }
+
+    fn read_string(&mut self) -> color_eyre::Result<String> {
+        Ok(String::from_utf8(self.read_bytes()?)?)
+    }
+
+    fn expect_str(&mut self, expected: &str) -> color_eyre::Result<()> {
+        let s = self.read_bytes()?;
+        ensure!(
+            s == expected.as_bytes(),
+            "expected {expected:?} in NAR, got {:?}",
+            String::from_utf8_lossy(&s)
+        );
+        Ok(())
+    }
+}
+
+/// Parse one `( type ... )` object, including its closing paren.
+fn stream_obj<R: std::io::Read, V: NarVisitor>(
+    r: &mut StreamReader<'_, R>,
+    visitor: &mut V,
+    depth: usize,
+) -> color_eyre::Result<V::Node> {
+    ensure!(
+        depth <= MAX_NAR_DEPTH,
+        "NAR nested deeper than {MAX_NAR_DEPTH} levels"
+    );
+    r.expect_str("(")?;
+    r.expect_str("type")?;
+    let type_str = r.read_string()?;
+    match type_str.as_str() {
+        "regular" => stream_regular(r, visitor),
+        "directory" => stream_directory(r, visitor, depth),
+        "symlink" => {
+            r.expect_str("target")?;
+            let target = r.read_string()?;
+            r.expect_str(")")?;
+            visitor.symlink(target)
+        },
+        other => bail!("unknown NAR node type: {other:?}"),
+    }
+}
+
+fn stream_regular<R: std::io::Read, V: NarVisitor>(
+    r: &mut StreamReader<'_, R>,
+    visitor: &mut V,
+) -> color_eyre::Result<V::Node> {
+    let mut executable = false;
+    loop {
+        let field = r.read_string()?;
+        match field.as_str() {
+            "executable" => {
+                r.read_bytes()?;
+                executable = true;
+            },
+            "contents" => {
+                let len = r.read_u64()?;
+                let mut contents = std::io::Read::take(&mut *r.inner, len);
+                let node = visitor.regular(executable, len, &mut contents)?;
+                // Skip whatever the visitor left unread, then make sure the
+                // contents were really there.
+                std::io::copy(&mut contents, &mut std::io::sink())?;
+                ensure!(
+                    contents.limit() == 0,
+                    "unexpected end of NAR in file contents"
+                );
+                r.skip_padding(len)?;
+                r.expect_str(")")?;
+                return Ok(node);
+            },
+            // Empty file with no contents field.
+            ")" => return visitor.regular(executable, 0, &mut std::io::empty()),
+            other => bail!("unexpected field in regular file: {other:?}"),
+        }
+    }
+}
+
+fn stream_directory<R: std::io::Read, V: NarVisitor>(
+    r: &mut StreamReader<'_, R>,
+    visitor: &mut V,
+    depth: usize,
+) -> color_eyre::Result<V::Node> {
+    let mut entries = Vec::new();
+    loop {
+        let token = r.read_string()?;
+        match token.as_str() {
+            "entry" => {
+                r.expect_str("(")?;
+                r.expect_str("name")?;
+                let name = r.read_string()?;
+                ensure!(
+                    !name.is_empty()
+                        && name != "."
+                        && name != ".."
+                        && !name.contains('/')
+                        && !name.contains('\0'),
+                    "invalid NAR entry name {name:?}"
+                );
+                r.expect_str("node")?;
+                let node = stream_obj(r, visitor, depth + 1)?;
+                r.expect_str(")")?;
+                entries.push((name, node));
+            },
+            ")" => return visitor.directory(entries),
+            other => bail!("unexpected token in directory: {other:?}"),
+        }
+    }
+}
+
 // --- Writing ---
 
 /// Write a `NarNode` tree to NAR format bytes.
@@ -417,6 +609,137 @@ fn write_cas_node_streaming<W: std::io::Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rebuilds a `NarNode` tree through the streaming parser.
+    struct TreeBuilder;
+
+    impl NarVisitor for TreeBuilder {
+        type Node = NarNode;
+
+        fn regular(
+            &mut self,
+            executable: bool,
+            len: u64,
+            contents: &mut dyn std::io::Read,
+        ) -> color_eyre::Result<NarNode> {
+            let mut data = Vec::new();
+            contents.read_to_end(&mut data)?;
+            assert_eq!(data.len() as u64, len);
+            Ok(NarNode::Regular { executable, data })
+        }
+
+        fn symlink(&mut self, target: String) -> color_eyre::Result<NarNode> {
+            Ok(NarNode::Symlink { target })
+        }
+
+        fn directory(&mut self, entries: Vec<(String, NarNode)>) -> color_eyre::Result<NarNode> {
+            Ok(NarNode::Directory {
+                entries: entries
+                    .into_iter()
+                    .map(|(name, node)| NarDirectoryEntry { name, node })
+                    .collect(),
+            })
+        }
+    }
+
+    fn sample_tree() -> NarNode {
+        NarNode::Directory {
+            entries: vec![
+                NarDirectoryEntry {
+                    name: "bin".to_owned(),
+                    node: NarNode::Directory {
+                        entries: vec![NarDirectoryEntry {
+                            name: "hello".to_owned(),
+                            node: NarNode::Regular {
+                                executable: true,
+                                data: b"#!/bin/sh\necho hello\n".to_vec(),
+                            },
+                        }],
+                    },
+                },
+                NarDirectoryEntry {
+                    name: "empty".to_owned(),
+                    node: NarNode::Regular {
+                        executable: false,
+                        data: Vec::new(),
+                    },
+                },
+                NarDirectoryEntry {
+                    name: "link".to_owned(),
+                    node: NarNode::Symlink {
+                        target: "bin/hello".to_owned(),
+                    },
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn stream_parse_matches_tree_parse() {
+        let tree = sample_tree();
+        let nar = write_nar(&tree);
+        let streamed = parse_nar_stream(&mut nar.as_slice(), &mut TreeBuilder).unwrap();
+        assert_eq!(streamed, tree);
+        assert_eq!(parse_nar(&nar).unwrap(), tree);
+    }
+
+    #[test]
+    fn stream_parse_skips_unread_contents() {
+        struct Skipper;
+        impl NarVisitor for Skipper {
+            type Node = u64;
+
+            fn regular(
+                &mut self,
+                _executable: bool,
+                len: u64,
+                _contents: &mut dyn std::io::Read,
+            ) -> color_eyre::Result<u64> {
+                Ok(len)
+            }
+
+            fn symlink(&mut self, _target: String) -> color_eyre::Result<u64> {
+                Ok(0)
+            }
+
+            fn directory(&mut self, entries: Vec<(String, u64)>) -> color_eyre::Result<u64> {
+                Ok(entries.iter().map(|(_, n)| n).sum())
+            }
+        }
+        let nar = write_nar(&sample_tree());
+        let total = parse_nar_stream(&mut nar.as_slice(), &mut Skipper).unwrap();
+        assert_eq!(total, b"#!/bin/sh\necho hello\n".len() as u64);
+    }
+
+    #[test]
+    fn stream_parse_rejects_truncated_nar() {
+        let nar = write_nar(&sample_tree());
+        for cut in [8, 40, nar.len() / 2, nar.len() - 8] {
+            assert!(
+                parse_nar_stream(&mut &nar[..cut], &mut TreeBuilder).is_err(),
+                "accepted NAR cut at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_parse_rejects_bad_entry_names() {
+        for name in ["", ".", "..", "a/b"] {
+            let tree = NarNode::Directory {
+                entries: vec![NarDirectoryEntry {
+                    name: name.to_owned(),
+                    node: NarNode::Symlink {
+                        target: "x".to_owned(),
+                    },
+                }],
+            };
+            let nar = write_nar(&tree);
+            assert!(
+                parse_nar_stream(&mut nar.as_slice(), &mut TreeBuilder).is_err(),
+                "accepted entry name {name:?}"
+            );
+        }
+    }
 
     #[test]
     fn roundtrip_regular_file() {
