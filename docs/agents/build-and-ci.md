@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-Requires Rust 1.85+ and `protoc`. Use the Nix dev shell for a reproducible environment:
+Requires Rust 1.91+ and `protoc`. Use the Nix dev shell for a reproducible environment:
 
 ```bash
 nix develop
