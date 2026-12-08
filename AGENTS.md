@@ -24,6 +24,7 @@ cargo clippy --workspace -- -D warnings  # lint (warnings are errors)
 - [Protocol & Architecture](docs/agents/protocol.md) — negotiate RPC, signing models, client config
 - [Server Storage Backends](docs/agents/server-storage.md) — filesystem, nix-store, castore (CAS), chunk negotiation, GC, HTTP endpoints
 - [iets](docs/agents/iets.md) — which `nix` commands run on the iets evaluator, `EKAPKGS_EVALUATOR`, packaging
+- [ekaos-switch](docs/agents/ekaos-switch.md) — in-process switch engine for ekaos toplevels: contract, unit classification, job order, interrupted switches
 
 ## Commands
 
@@ -35,3 +36,4 @@ cargo clippy --workspace -- -D warnings  # lint (warnings are errors)
 - [template](docs/agents/cmd-template.md) — core-pkgs Nix expression generator (stdenv, cmake, meson, rust, go, python, auto)
 - [registry](docs/agents/cmd-registry.md) — flake registry management (list, add, remove, pin, resolve)
 - [fuse](docs/agents/cmd-fuse.md) — on-demand `/usr/lib` FUSE layer serving shared libraries from Nix cache
+- [lease](docs/agents/cmd-lease.md) — lend a Nix builder to another machine over iroh with a one-time ticket
