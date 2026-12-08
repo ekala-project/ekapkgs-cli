@@ -39,6 +39,20 @@ ekapkgs develop                         # cache-aware nix develop
 ekapkgs develop .#devShells.x86_64-linux.default
 ```
 
+### Try a package without installing it
+
+```
+ekapkgs try cowsay -- cowsay hello         # run one command with the package
+ekapkgs try jq ripgrep                     # interactive shell with both
+ekapkgs try my-tool --flake github:user/repo -- my-tool --help
+ekapkgs wtf htop                           # find a package providing `htop` and run it
+ekapkgs wtf cowsay hello                   # arguments go to the command
+```
+
+`try` wraps `nix shell` and leaves nothing in your profile. `wtf` searches
+nixpkgs (or `--flake`) for packages that provide the command, asks you to
+pick one when there are several, and runs it.
+
 ### Cache management
 
 ```
@@ -46,16 +60,45 @@ ekapkgs cache add mycache http://localhost:8080    # register a named cache
 ekapkgs cache list                                 # show configured caches
 ekapkgs cache remove mycache                       # remove a cache entry
 
-ekapkgs cache push mycache nixpkgs#hello           # push using cache name
-ekapkgs cache pull mycache nixpkgs#firefox          # pre-fetch closure
+ekapkgs cache push --cache mycache nixpkgs#hello   # push a closure
+ekapkgs cache push --sources-only nixpkgs#hello    # push sources and .drv graph only
+ekapkgs cache pull --cache mycache nixpkgs#firefox # pre-fetch a closure
+
+ekapkgs cache warm .#nixosConfigurations.prod --from-flake-lock-diff HEAD~1..HEAD
+ekapkgs cache warm .#nixosConfigurations.prod --old old.lock --new flake.lock
+
+ekapkgs cache status                               # storage, dedup and GC stats
+ekapkgs cache history -o history.csv               # past status snapshots as CSV
 
 ekapkgs cache auth login mycache --token TOKEN     # save push credentials
+ekapkgs cache auth logout mycache                  # forget them
 ekapkgs cache auth token mycache --admin-token SECRET  # mint token from server
 ekapkgs cache auth status                          # show caches and auth status
 ```
 
-The `EKAPKGS_TOKEN` environment variable can be used for push authentication,
-which is useful in nix post-build hooks with a credentials file.
+`push`, `pull`, `status` and `history` take a cache name or URL with
+`--cache`. Without it they use `EKAPKGS_CACHE_URL` if set, then the primary
+cache from `config.toml`. The `EKAPKGS_TOKEN` environment variable can be
+used for push authentication, which is useful in nix post-build hooks with
+a credentials file.
+
+`push --sources-only` sends only the sources and the derivation graph, for
+slow links: the receiving machine builds from source instead of
+downloading built NARs. `warm` evaluates the installable against an old and
+a new `flake.lock` (from a git range, or two files) and downloads the
+paths that changed, so a later switch or deploy finds them locally.
+
+#### Local substituter proxy
+
+```
+ekapkgs substituter                        # listen on localhost:7422
+ekapkgs substituter --port 8000 --upstream https://cache.example.org
+```
+
+Runs a local HTTP binary cache that batches Nix's narinfo queries into
+negotiate calls to the upstream ekapkgs server (default: the primary
+cache). Point Nix at it with `substituters = http://localhost:7422` to get
+the single-round-trip protocol from plain `nix` commands.
 
 ### Closure analysis
 
@@ -63,6 +106,8 @@ which is useful in nix post-build hooks with a credentials file.
 ekapkgs closure size nixpkgs#hello          # size breakdown by path
 ekapkgs closure why-depends nixpkgs#hello nixpkgs#glibc
 ekapkgs closure diff nixpkgs#hello nixpkgs#curl
+ekapkgs closure diff /nix/store/…-a.drv /nix/store/…-b.drv  # why two builds differ
+ekapkgs closure diff A.drv B.drv --depth 3                  # limit recursion
 ekapkgs closure sbom nixpkgs#hello          # CycloneDX 1.7 SBOM (runtime closure)
 ekapkgs closure sbom nixpkgs#hello --buildtime        # include build-time deps
 ekapkgs closure sbom nixpkgs#hello --format csv       # CSV output
@@ -70,7 +115,18 @@ ekapkgs closure sbom nixpkgs#hello -o sbom.cdx.json   # write to file
 ekapkgs closure sbom-diff OLD NEW                      # diff two closures by package
 ekapkgs closure sbom-diff OLD NEW --format json        # structured JSON diff
 ekapkgs closure sbom-diff OLD NEW --format csv         # CSV diff
+ekapkgs closure docker nixpkgs#hello                   # build and `docker load` an image
+ekapkgs closure docker nixpkgs#hello --name hello --tag 1.0 -o hello.tar
+ekapkgs closure docker nixpkgs#redis --entrypoint redis-server --cmd /etc/redis.conf
 ```
+
+`closure diff` on two `.drv` paths diffs the derivations recursively, like
+`nix-diff`, to show why the builds differ. For anything else it runs
+`nix store diff-closures`.
+
+`closure docker` builds a layered image of the runtime closure with
+`dockerTools.streamLayeredImage`. The entrypoint defaults to
+`meta.mainProgram` when the package sets it.
 
 Package metadata (CPE, PURL, license, description, source URLs, position)
 is extracted via `nix eval --apply` with recursive dependency traversal,
@@ -137,12 +193,19 @@ sudo ekapkgs system boot                   # add boot entry, activate on reboot
 sudo ekapkgs system test                   # activate, leaving profile and boot entry
 ekapkgs system build                       # build only, print store path
 ekapkgs system list-generations            # list system generations
+ekapkgs system diff                        # closure diff against /run/current-system
+ekapkgs system update-check                # are updates available? (--json)
+sudo ekapkgs system update                 # nix flake update, then rebuild
 sudo ekapkgs system rollback               # roll back to previous generation
+sudo ekapkgs system rollback 42            # roll back to generation 42
 ekapkgs system rollback --dry-run          # preview rollback
 ekapkgs system prune-boot-entries          # remove orphaned boot entries from ESP
 ekapkgs system prune-boot-entries --gc     # garbage collect first, then prune
 ekapkgs system prune-boot-entries --dry-run
 ```
+
+`system diff` and `update-check` exit 0 when there is something to update
+and 1 when the system is up to date, so scripts can test them.
 
 `switch`, `boot`, `test`, `rollback` and `update` need root. ekaos
 configurations are switched in-process: units are stopped, started,
@@ -163,6 +226,8 @@ into a dedicated nix profile at `/nix/var/nix/profiles/ekapkgs-system-packages`:
 ekapkgs system packages add htop vim         # add and install (requires sudo)
 ekapkgs system packages remove htop          # remove from manifest and profile
 ekapkgs system packages list                 # list installed packages
+ekapkgs system packages present htop         # exit 0 if all are installed
+ekapkgs system packages missing htop         # exit 0 if none are installed
 ekapkgs system packages export -o sys.toml   # export manifest
 ekapkgs system packages import sys.toml      # import and install
 ```
@@ -174,6 +239,7 @@ Replaces `home-manager` for per-user dotfiles, packages, and environment:
 ```
 ekapkgs home switch                        # build and activate home config
 ekapkgs home build                         # build only, print store path
+ekapkgs home update                        # nix flake update, then rebuild
 ekapkgs home generations                   # list home generations
 ekapkgs home rollback                      # roll back to previous generation
 ```
@@ -195,6 +261,8 @@ ekapkgs home packages add alacritty ripgrep  # add and install immediately
 ekapkgs home packages remove alacritty       # remove from manifest and profile
 ekapkgs home packages list                   # list installed packages
 ekapkgs home packages list --json            # machine-readable output
+ekapkgs home packages present rg jq          # exit 0 if all are installed or on PATH
+ekapkgs home packages missing rg             # exit 0 if none are
 ekapkgs home packages export                 # print manifest to stdout
 ekapkgs home packages export -o pkgs.toml    # export to file
 ekapkgs home packages import pkgs.toml       # import and install
@@ -206,6 +274,38 @@ Packages can come from different flakes:
 ```
 ekapkgs home packages add my-tool --flake github:user/repo
 ```
+
+#### Home services
+
+Run user services (systemd user units) without writing Nix. Managed via
+`~/.config/ekapkgs/home-services.toml`:
+
+```
+ekapkgs home services add redis --template redis       # add from a template and start it
+ekapkgs home services add my-api --flake . --set ports.http.port=8080
+ekapkgs home services set my-api ports.http.port 9090  # change an option
+ekapkgs home services unset my-api ports.http.port     # back to the default
+ekapkgs home services disable redis                    # keep the config, stop running it
+ekapkgs home services enable redis
+ekapkgs home services apply --dry-run                  # preview changes to the units
+ekapkgs home services apply                            # build and sync with systemd
+ekapkgs home services status                           # runtime status (--json)
+ekapkgs home services logs redis -f                    # follow logs (-n, --since)
+ekapkgs home services restart redis
+ekapkgs home services list --all                       # include disabled services
+ekapkgs home services inspect redis                    # fully resolved configuration
+ekapkgs home services schema redis                     # available options
+ekapkgs home services validate                         # check the manifest
+ekapkgs home services update                           # rebuild packages and restart
+ekapkgs home services remove redis --purge             # also delete its data
+ekapkgs home services export -o services.toml
+ekapkgs home services import services.toml --merge
+ekapkgs home services linger --enable                  # keep services running after logout
+```
+
+Templates: `redis`, `postgres`, `mysql`, `mongodb`, `rabbitmq`, `nats`,
+`minio`, `nginx`, `caddy`, `memcached`, `clickhouse`. `add` and `remove`
+apply the change right away; pass `--no-apply` to only edit the manifest.
 
 ### Directory environments
 
@@ -228,7 +328,9 @@ ekapkgs env init                           # create .ekapkgs-env.toml
 ekapkgs env add jq ripgrep fd              # add packages
 ekapkgs env remove fd                      # remove a package
 ekapkgs env list                           # show packages and flakes
+ekapkgs env status                         # active? trusted? (--json)
 ekapkgs env reload                         # rebuild profile from manifest
+ekapkgs env clean                          # delete cached profiles and renders
 ekapkgs env allow                          # trust this environment
 ekapkgs env disallow                       # revoke trust
 ```
@@ -246,6 +348,21 @@ ekapkgs env flake-add github:foo/bar --override-input nixpkgs=github:NixOS/nixpk
 ekapkgs env flake-remove github:user/repo
 ekapkgs env flake-pin github:other/tools   # pin to current revision
 ekapkgs env flake-pin github:other/tools --rev deadbeef
+```
+
+#### Dev shell services
+
+Services scoped to a directory environment run under
+[process-compose](https://github.com/F1bonacc1/process-compose) while you
+work in it:
+
+```
+ekapkgs env services add redis --template redis
+ekapkgs env services add worker --set command=./run-worker.sh
+ekapkgs env services list                  # (--json)
+ekapkgs env services status
+ekapkgs env services restart worker
+ekapkgs env services remove worker
 ```
 
 #### Shell hooks
@@ -296,7 +413,7 @@ nixpkgs = "github:NixOS/nixpkgs/nixos-24.05"
 ### Package templates
 
 Generate core-pkgs-compatible Nix package expressions from templates.
-Supports auto-detection from source files and GitHub URL metadata
+Supports auto-detection from source files and GitHub/GitLab URL metadata
 fetching with source hash prefetching.
 
 ```
@@ -306,6 +423,8 @@ ekapkgs template auto                          # auto-detect from source files
 ekapkgs template go --from-url github.com/user/repo   # fetch metadata from GitHub
 ekapkgs template cmake --pname mylib --version 1.0.0  # override metadata
 ekapkgs template meson --license lgpl21Plus            # set license
+ekapkgs template auto --from-url gitlab.com/group/project
+ekapkgs template rust --from-url git.example.org/user/repo --forge gitlab  # self-hosted
 ```
 
 Available templates: `stdenv`, `cmake`, `meson`, `rust`, `go`, `python`, `auto`.
@@ -462,6 +581,7 @@ options.
 
 ```
 ekapkgs doctor                             # check nix, store, caches, disk space
+ekapkgs status services                    # home and dev shell services in one list (--json)
 ```
 
 ### Shell completions
@@ -507,6 +627,10 @@ ekapkgs cache auth token mycache --admin-token secret
 # Certificate signing (optional)
 ekapkgs-serve generate-ca ekapkgs-root-ca-1
 ekapkgs-serve issue-cert cache-2025 --ca-key ekapkgs-root-ca-1.sec --ca-name ekapkgs-root-ca-1
+
+# Recompress castore chunks to the current zstd level (offline)
+ekapkgs-serve compress-chunks /var/cache/ekapkgs --dry-run
+ekapkgs-serve compress-chunks /var/cache/ekapkgs -j 8
 ```
 
 Server config:
@@ -553,7 +677,7 @@ as gRPC. Plain `nix build --substituters http://your-server` works unchanged.
 
 ## Building
 
-Requires Rust 1.85+, `protoc`, and `libfuse3-dev`:
+Requires Rust 1.91+, `protoc`, and `libfuse3-dev`:
 
 ```
 nix shell nixpkgs#gcc nixpkgs#protobuf nixpkgs#fuse3
@@ -565,13 +689,16 @@ cargo test --workspace
 
 ```
 crates/
-  ekapkgs/            # client binary
-  ekapkgs-serve/      # server binary
-  ekapkgs-protocol/   # protobuf types + cert verification (no IO)
-  ekapkgs-nix/        # nix CLI wrapping
-  ekapkgs-ui/         # logging, progress bars
+  ekapkgs/                   # client binary
+  ekapkgs-serve/             # server binary
+  ekapkgs-protocol/          # protobuf types + cert verification (no IO)
+  ekapkgs-nix/               # nix CLI wrapping
+  ekapkgs-ui/                # logging, progress bars
+  ekaos-switch/              # in-process switch engine for ekaos systems
+  ekapkgs-integration-tests/ # end-to-end tests against a real server
 proto/
-  ekapkgs/v1/         # canonical .proto definitions
+  ekapkgs/v1/                # canonical .proto definitions
+nix/                         # packaging, dev shell, NixOS module, VM tests
 ```
 
 ## License
