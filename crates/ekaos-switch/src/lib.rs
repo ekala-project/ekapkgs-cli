@@ -91,7 +91,12 @@ pub struct Outcome {
     pub reboot_required: bool,
     pub activation_failed: bool,
     pub failed_jobs: Vec<FailedJob>,
+    /// Units left failed after the switch, including ones that had
+    /// already failed before it.
     pub failed_units: Vec<String>,
+    /// The `failed_units` that had already failed before the switch, so
+    /// the switch did not cause them.
+    pub previously_failed_units: Vec<String>,
     pub new_units: Vec<String>,
 }
 
@@ -111,6 +116,15 @@ impl Outcome {
 
     pub fn success(&self) -> bool {
         self.exit_code() == 0
+    }
+
+    /// The `failed_units` that the switch left failed, leaving out the
+    /// ones that had already failed before it.
+    pub fn newly_failed_units(&self) -> impl Iterator<Item = &str> {
+        self.failed_units
+            .iter()
+            .filter(|u| !self.previously_failed_units.contains(u))
+            .map(String::as_str)
     }
 }
 

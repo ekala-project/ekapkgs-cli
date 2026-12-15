@@ -16,6 +16,7 @@
 - `cache add`, `cache remove` and the `cache auth` commands keep every key when they rewrite `config.toml`; they dropped `channel_input`, `channel_url`, `index_url` and `evaluator` from `[defaults]`
 - `system rollback` switches the profile to the existing generation (`nix-env --switch-generation`), as `nixos-rebuild --rollback` does; it added a new generation holding the old system, so a second rollback went forward again
 - A failed `system switch`/`boot` puts the profile back on the generation it was at instead of adding another generation; the failed generation is kept but no longer the default
+- Units that had already failed before a `system switch` are still reported but no longer trigger the auto-rollback
 - `config.toml` is written atomically with mode `0600` every time it is saved; an existing file kept its old mode, so a token could be saved world-readable
   - A symlinked `config.toml` stays a link and the file it points to is rewritten; a link into the Nix store (as home-manager makes) gives an error instead of being replaced
 - `cache warm` evaluates against each lock with `--reference-lock-file --no-write-lock-file` instead of copying `flake.nix` and `nix/` to a temp directory, so flakes that use other files evaluate correctly
