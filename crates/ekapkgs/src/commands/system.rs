@@ -301,6 +301,7 @@ fn cmd_activate(
     activation::apply(&activation::Request {
         profile: &profile,
         generation: Path::new(&system_path),
+        existing_generation: None,
         specialisation: opts.specialisation.as_deref(),
         action,
         install_bootloader: opts.install_bootloader,
@@ -602,9 +603,13 @@ fn cmd_rollback(target_gen: Option<u64>, dry_run: bool, profile: &str) -> color_
         return Ok(());
     }
 
+    // Switch the profile to the existing generation, as `nixos-rebuild
+    // --rollback` does, rather than adding a new one that holds the same
+    // system: repeated rollbacks keep walking back.
     activation::apply(&activation::Request {
         profile,
         generation: target_path,
+        existing_generation: Some(target_num),
         specialisation: None,
         action: Action::Switch,
         install_bootloader: false,
