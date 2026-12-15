@@ -257,8 +257,17 @@ fn run_engine(toplevel: &Path, action: Action, install_bootloader: bool) -> colo
             .collect();
         problems.push(format!("jobs failed: {}", jobs.join(", ")));
     }
-    if !outcome.failed_units.is_empty() {
-        problems.push(format!("units failed: {}", outcome.failed_units.join(", ")));
+    // Units that were already failing before the switch are not the new
+    // configuration's doing, and rolling back would not fix them.
+    if !outcome.previously_failed_units.is_empty() {
+        tracing::warn!(
+            "Units that had already failed before the switch are still failing: {}",
+            outcome.previously_failed_units.join(", ")
+        );
+    }
+    let newly_failed: Vec<&str> = outcome.newly_failed_units().collect();
+    if !newly_failed.is_empty() {
+        problems.push(format!("units failed: {}", newly_failed.join(", ")));
     }
     if problems.is_empty() {
         Ok(())
