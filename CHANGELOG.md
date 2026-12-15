@@ -19,6 +19,10 @@
   - `lease grant` prints a one-time ticket; the borrower's builds run there as an untrusted Nix client in the sandbox
   - `lease connect -- <command>` runs the command with the lease as its builder; without a command it prints a `--builders` argument
   - `--relay` picks the relay servers (e.g. a self-hosted `iroh-relay`) and `--no-relay` turns them off; the ticket carries the lender's relays to the borrower
+- `system prune-boot-entries` prunes kernels and initrds in `EFI/ekaos`, where the ekaos systemd-boot builder puts them; it only looked in `EFI/nixos`, which is still pruned too
+  - Boot-counted entries (`nixos-generation-N+3-0.conf`) are recognised, so the default entry and its kernel are kept and old counted entries are removed
+  - Entries and UKIs for named profiles in `system-profiles/` are matched against that profile's generations instead of the main `system` profile's
+  - Files referenced by any surviving entry, including entries from other distributions, are kept; if no surviving entry references any file, nothing in `EFI/ekaos` or `EFI/nixos` is removed
 - Evaluate with [iets](https://github.com/numtide/iets) when it is installed
   - `eval`, `build`, `derivation show`, `search`, `print-dev-env` and `develop` on local flakes run as `iets nix ...`; everything else still runs `nix`
   - `system`, `home` and `deploy` builds use `--print-out-paths` instead of `--json`, so they run on iets
