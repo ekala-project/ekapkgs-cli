@@ -6,7 +6,7 @@ use std::process::Command;
 
 use crate::fstab::Fstab;
 use crate::manager::{JobKind, Manager};
-use crate::plan::{Journal, List, Planner, read_list, remove_if_exists};
+use crate::plan::{Journal, List, Planner, UnitState, read_list, remove_if_exists};
 use crate::{Action, Error, Options, Outcome};
 
 const SYSINIT_REACTIVATION_TARGET: &str = "sysinit-reactivation.target";
@@ -131,6 +131,17 @@ fn systemd_changed(paths: &Paths, toplevel: &Path) -> bool {
     pid1_changed || conf_changed
 }
 
+/// Whether `unit` counts as failed: failed outright, or a service
+/// waiting to restart after its last run failed.
+fn is_failing(manager: &mut dyn Manager, unit: &str, state: &UnitState) -> Result<bool, Error> {
+    if state.state == "failed" {
+        return Ok(true);
+    }
+    Ok(state.substate == "auto-restart"
+        && unit.ends_with(".service")
+        && manager.exec_main_status(unit)? != 0)
+}
+
 /// Switch the running system. `opts.action` is `Switch`, `Test` or
 /// `DryActivate`; the boot loader has already been handled.
 pub(crate) fn activate(
@@ -164,6 +175,12 @@ pub(crate) fn activate(
     let journal = Journal::new(&run_dir, dry);
 
     let active = manager.active_units()?;
+    let mut previously_failing = BTreeSet::new();
+    for (unit, state) in &active {
+        if is_failing(manager, unit, state)? {
+            previously_failing.insert(unit.clone());
+        }
+    }
     let mut planner = Planner::new(
         paths.unit_dir(),
         toplevel.join("etc/systemd/system"),
@@ -341,15 +358,7 @@ pub(crate) fn activate(
     // bus to go quiet first. This is a race by nature.
     manager.settle();
     for (unit, state) in manager.active_units()? {
-        if state.state == "failed" {
-            outcome.failed_units.push(unit);
-            continue;
-        }
-        // auto-restart is a failure if the last run failed.
-        if state.substate == "auto-restart"
-            && unit.ends_with(".service")
-            && manager.exec_main_status(&unit)? != 0
-        {
+        if is_failing(manager, &unit, &state)? {
             outcome.failed_units.push(unit);
             continue;
         }
@@ -360,9 +369,21 @@ pub(crate) fn activate(
     }
     outcome.failed_units.sort_by_key(|u| u.to_lowercase());
     outcome.new_units.sort_by_key(|u| u.to_lowercase());
+    // Units that were failing before the switch, e.g. an unrelated broken
+    // service, are reported but not blamed on the new configuration.
+    outcome.previously_failed_units = outcome
+        .failed_units
+        .iter()
+        .filter(|u| previously_failing.contains(*u))
+        .cloned()
+        .collect();
 
     report("the following new units were started", &outcome.new_units);
     report("warning: the following units failed", &outcome.failed_units);
+    report(
+        "of these, the following had already failed before the switch",
+        &outcome.previously_failed_units,
+    );
 
     if outcome.exit_code() == 0 {
         tracing::info!(
@@ -590,6 +611,7 @@ mod tests {
         );
         assert_eq!(outcome.new_units, ["new.service"]);
         assert_eq!(outcome.failed_units, ["broken.service"]);
+        assert!(outcome.previously_failed_units.is_empty());
         assert_eq!(outcome.exit_code(), 4);
         // Every list was consumed.
         for list in ["start", "restart", "reload", "activation-reload"] {
@@ -650,6 +672,54 @@ mod tests {
             ..FakeManager::default()
         };
         let outcome = activate(&options(&tree, Action::Test), &tree.paths, &mut manager).unwrap();
+        assert_eq!(outcome.exit_code(), 4);
+    }
+
+    #[test]
+    fn units_failing_before_the_switch_are_told_apart() {
+        let tree = tree();
+        let state = |state: &str, substate: &str| UnitState {
+            state: state.to_owned(),
+            substate: substate.to_owned(),
+            fragment_path: String::new(),
+        };
+        let mut manager = FakeManager {
+            units: [
+                ("old.service".to_owned(), state("failed", "failed")),
+                (
+                    "looping.service".to_owned(),
+                    state("activating", "auto-restart"),
+                ),
+                active(&tree, "fine.service"),
+            ]
+            .into(),
+            ..FakeManager::default()
+        };
+        manager.after = Some(
+            [
+                ("old.service".to_owned(), state("failed", "failed")),
+                (
+                    "looping.service".to_owned(),
+                    state("activating", "auto-restart"),
+                ),
+                ("fine.service".to_owned(), state("failed", "failed")),
+            ]
+            .into(),
+        );
+        let outcome = activate(&options(&tree, Action::Test), &tree.paths, &mut manager).unwrap();
+        assert_eq!(
+            outcome.failed_units,
+            ["fine.service", "looping.service", "old.service"]
+        );
+        assert_eq!(
+            outcome.previously_failed_units,
+            ["looping.service", "old.service"]
+        );
+        assert_eq!(
+            outcome.newly_failed_units().collect::<Vec<_>>(),
+            ["fine.service"]
+        );
+        // Every failed unit still counts towards the exit status.
         assert_eq!(outcome.exit_code(), 4);
     }
 
