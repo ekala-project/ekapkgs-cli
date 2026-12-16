@@ -22,7 +22,9 @@ clap-verbosity-flag.workspace = true
 color-eyre.workspace = true
 tracing.workspace = true
 tokio.workspace = true
-tonic.workspace = true
+# TLS for gRPC to `https://` caches.
+tonic = { workspace = true, features = ["tls-native-roots", "tls-webpki-roots"] }
+rustls = { workspace = true, features = ["ring"] }
 reqwest.workspace = true
 futures.workspace = true
 indicatif.workspace = true

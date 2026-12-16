@@ -64,6 +64,9 @@ tower-http = { version = "0.6", features = ["compression-zstd", "cors", "timeout
 
 prost = "0.13"
 tonic = "0.12"
+# Each binary installs its crypto provider at startup and enables only that
+# provider's feature here; see the main.rs of ekapkgs and ekapkgs-serve.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
 iroh = "1.5"
 rusqlite = { version = "0.32", features = ["bundled"] }
 
