@@ -7,6 +7,7 @@ mod commands;
 mod completions;
 mod config;
 mod download;
+mod manifest_entry;
 mod negotiate;
 mod package_validate;
 mod prefetch;
