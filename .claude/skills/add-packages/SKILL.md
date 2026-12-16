@@ -18,7 +18,7 @@ ekapkgs home packages add <packages>... [--flake <flake>]
 ekapkgs home packages remove <packages>...
 
 # List
-ekapkgs home packages list [--verbose]  # --verbose shows when/by whom
+ekapkgs home packages list [--provenance]  # --provenance shows when/by whom
 ```
 
 Stored in `~/.config/ekapkgs/home-packages.toml`. Uses fast path via store path index when available.
@@ -28,7 +28,7 @@ Stored in `~/.config/ekapkgs/home-packages.toml`. Uses fast path via store path 
 ```bash
 ekapkgs system packages add <packages>... [--flake <flake>]
 ekapkgs system packages remove <packages>...
-ekapkgs system packages list [--verbose]
+ekapkgs system packages list [--provenance]
 ```
 
 Requires sudo. Stored in `~/.config/ekapkgs/system-packages.toml`, uses profile at `/nix/var/nix/profiles/ekapkgs-system-packages`.
@@ -71,7 +71,7 @@ ekapkgs home packages import packages.toml [--merge]
 
 ## Provenance tracking
 
-Packages record `added_at` (timestamp) and `added_by` (from `$EKAPKGS_CALLER` or "user"). View with `--verbose`:
+Packages record `added_at` (timestamp) and `added_by` (from `$EKAPKGS_CALLER` or "user"). View with `--provenance`:
 
 ```
 NAME                     ADDED            BY                   FLAKE

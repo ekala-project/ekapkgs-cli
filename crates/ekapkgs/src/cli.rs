@@ -17,7 +17,7 @@ pub struct Cli {
     pub command: Command,
 
     #[command(flatten)]
-    pub verbose: clap_verbosity_flag::Verbosity,
+    pub verbose: clap_verbosity_flag::Verbosity<clap_verbosity_flag::InfoLevel>,
 }
 
 #[derive(Subcommand)]
@@ -801,8 +801,10 @@ pub enum HomePackagesCommand {
         json: bool,
 
         /// Show provenance metadata (when added, by whom).
-        #[arg(long, short)]
-        verbose: bool,
+        ///
+        /// Not `--verbose`: that is the global flag for log verbosity.
+        #[arg(long)]
+        provenance: bool,
     },
 
     /// Export the package manifest for syncing to another machine.
@@ -1314,8 +1316,10 @@ pub enum SystemPackagesCommand {
         json: bool,
 
         /// Show provenance metadata (when added, by whom).
-        #[arg(long, short)]
-        verbose: bool,
+        ///
+        /// Not `--verbose`: that is the global flag for log verbosity.
+        #[arg(long)]
+        provenance: bool,
     },
 
     /// Export the system package manifest.
@@ -1781,4 +1785,37 @@ pub enum ActivationMode {
     Switch,
     Boot,
     Test,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::Cli;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    /// A subcommand argument with the same id as the global `verbose`
+    /// count made clap panic when the matches were read.
+    #[test]
+    fn packages_list_flags_do_not_clash_with_global_verbosity() {
+        for args in [
+            &["ekapkgs", "home", "packages", "list", "--provenance"][..],
+            &["ekapkgs", "-v", "home", "packages", "list"],
+            &[
+                "ekapkgs",
+                "system",
+                "packages",
+                "list",
+                "--provenance",
+                "-q",
+            ],
+            &["ekapkgs", "system", "packages", "list", "-vv"],
+        ] {
+            Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+    }
 }

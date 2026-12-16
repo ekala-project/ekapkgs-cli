@@ -279,7 +279,7 @@ secret_key_file = "{}"
 
         let _ = self.child.kill();
         let _ = self.child.wait();
-        // The log goes to stdout; panics and early errors to stderr.
+        // The log and panics both go to stderr; read stdout too in case.
         let mut log = String::new();
         if let Some(mut stdout) = self.child.stdout.take() {
             let _ = stdout.read_to_string(&mut log);
