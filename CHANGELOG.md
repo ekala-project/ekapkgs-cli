@@ -4,6 +4,8 @@
 
 ### Client
 
+- A cache server can no longer write files outside the download staging directory. Every path entry from a negotiate response is checked before anything is written for it: the NAR `URL` must be `nar/<file>`, the store path and references must be valid store paths, and narinfo fields can't contain control characters. Before, an absolute or `../` URL from a hostile cache, or from anyone on a plain-HTTP link, wrote a file of its choosing, as root under `sudo ekapkgs system switch`
+  - The `substituter` proxy refuses such entries instead of passing them on to Nix
 - `lease grant` and `lease connect` lend a machine's Nix builder to another machine for a fixed time, over iroh, without SSH or open ports
   - `lease grant` prints a one-time ticket; the borrower's builds run there as an untrusted Nix client in the sandbox
   - `lease connect -- <command>` runs the command with the lease as its builder; without a command it prints a `--builders` argument

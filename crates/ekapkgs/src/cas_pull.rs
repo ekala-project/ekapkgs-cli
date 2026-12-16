@@ -173,12 +173,15 @@ pub async fn cas_pull(
             continue;
         };
 
-        // Stream NAR directly from CAS chunks — only one file's data is
-        // in memory at a time.
-        let nar_path = staging_dir.path().join(&entry.url);
-        if let Some(parent) = nar_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
+        // Check what the server sent before using it to name files.
+        let valid = match crate::manifest_entry::validate(entry) {
+            Ok(valid) => valid,
+            Err(e) => {
+                tracing::warn!("Skipping CAS path {hash}: {e}");
+                reassembly_bar.inc(1);
+                continue;
+            },
+        };
 
         let nar_bytes = {
             let mut buf = Vec::new();
@@ -203,12 +206,7 @@ pub async fn cas_pull(
             continue;
         }
 
-        tokio::fs::write(&nar_path, &nar_bytes).await?;
-
-        // Write narinfo.
-        let narinfo_text = crate::download::build_narinfo_text(entry);
-        let narinfo_path = staging_dir.path().join(format!("{hash}.narinfo"));
-        tokio::fs::write(&narinfo_path, narinfo_text).await?;
+        valid.stage(staging_dir.path(), &nar_bytes).await?;
 
         reassembled += 1;
         reassembly_bar.inc(1);
