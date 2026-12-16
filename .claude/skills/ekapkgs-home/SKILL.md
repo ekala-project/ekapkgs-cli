@@ -22,7 +22,7 @@ When no installable is given, tries `.#config.home.build.activationPackage` firs
 ```bash
 ekapkgs home packages add <packages>... [--flake <flake>]
 ekapkgs home packages remove <packages>...
-ekapkgs home packages list [--json] [--verbose]
+ekapkgs home packages list [--json] [--provenance]
 ekapkgs home packages present <packages>...  # exit 0 if all present
 ekapkgs home packages missing <packages>...  # exit 0 if all missing
 ekapkgs home packages export [-o file]
@@ -31,7 +31,7 @@ ekapkgs home packages import <file> [--merge]
 
 - Packages are stored in `~/.config/ekapkgs/home-packages.toml`
 - Fast path via store path index for instant installs
-- `--verbose` shows provenance metadata (when added, by whom)
+- `--provenance` shows provenance metadata (when added, by whom)
 - `$EKAPKGS_CALLER` env var sets the "added_by" field (default: "user")
 
 ## Services (systemd user units)

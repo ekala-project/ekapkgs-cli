@@ -832,7 +832,7 @@ fn cmd_packages(command: SystemPackagesCommand) -> color_eyre::Result<()> {
         SystemPackagesCommand::Remove { packages } => cmd_packages_remove(&packages),
         SystemPackagesCommand::Present { packages } => cmd_packages_present(&packages),
         SystemPackagesCommand::Missing { packages } => cmd_packages_missing(&packages),
-        SystemPackagesCommand::List { json, verbose } => cmd_packages_list(json, verbose),
+        SystemPackagesCommand::List { json, provenance } => cmd_packages_list(json, provenance),
         SystemPackagesCommand::Export { output } => cmd_packages_export(output.as_deref()),
         SystemPackagesCommand::Import { file, merge } => cmd_packages_import(&file, merge),
     }

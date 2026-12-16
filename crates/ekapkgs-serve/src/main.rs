@@ -58,7 +58,7 @@ struct Cli {
     signing_key: Option<PathBuf>,
 
     #[command(flatten)]
-    verbose: clap_verbosity_flag::Verbosity,
+    verbose: clap_verbosity_flag::Verbosity<clap_verbosity_flag::InfoLevel>,
 }
 
 fn default_jobs() -> usize {
