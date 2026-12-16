@@ -116,16 +116,13 @@ pub fn execute(command: CacheCommand) -> color_eyre::Result<()> {
 
 fn cmd_status(cache_name: Option<&str>) -> color_eyre::Result<()> {
     use ekapkgs_protocol::ekapkgs::v1::CacheStatusRequest;
-    use ekapkgs_protocol::ekapkgs::v1::cache_service_client::CacheServiceClient;
 
     let config = ClientConfig::load()?;
     let (server_url, _token) = resolve_cache_for_action(&config, cache_name)?;
 
     let rt = tokio::runtime::Runtime::new()?;
     let response = rt.block_on(async {
-        let mut client = CacheServiceClient::connect(server_url.clone())
-            .await?
-            .max_decoding_message_size(64 * 1024 * 1024);
+        let mut client = crate::negotiate::connect(&server_url).await?;
 
         let resp = client
             .cache_status(tonic::Request::new(CacheStatusRequest {}))
@@ -269,16 +266,13 @@ fn cmd_history(output: &std::path::Path, cache_name: Option<&str>) -> color_eyre
     use std::io::Write;
 
     use ekapkgs_protocol::ekapkgs::v1::CacheHistoryRequest;
-    use ekapkgs_protocol::ekapkgs::v1::cache_service_client::CacheServiceClient;
 
     let config = ClientConfig::load()?;
     let (server_url, _token) = resolve_cache_for_action(&config, cache_name)?;
 
     let rt = tokio::runtime::Runtime::new()?;
     let response = rt.block_on(async {
-        let mut client = CacheServiceClient::connect(server_url.clone())
-            .await?
-            .max_decoding_message_size(64 * 1024 * 1024);
+        let mut client = crate::negotiate::connect(&server_url).await?;
 
         let resp = client
             .cache_history(tonic::Request::new(CacheHistoryRequest {}))
@@ -339,6 +333,7 @@ fn cmd_push(paths: &[String], cache_name: Option<&str>) -> color_eyre::Result<()
 
     let (server_url, token) = resolve_cache_for_action(&config, cache_name)?;
     let base_url = server_url.trim_end_matches('/');
+    warn_insecure_token(base_url, token.as_deref());
 
     let (top_level_paths, store_paths) = resolve_store_paths(paths)?;
 

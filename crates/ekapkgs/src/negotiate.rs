@@ -4,6 +4,7 @@ use ekapkgs_protocol::ekapkgs::v1::{
     B3Digest, ChunkNegotiateRequest, ChunkNegotiateResponse, Compression, NarChunk,
     NegotiateRequest, NegotiateResponse, StreamNarsRequest,
 };
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 /// Threshold above which we send a bloom filter instead of a flat list.
 /// At 1000 chunks × 34 bytes ≈ 34 KB (flat list) vs ~1.2 KB (bloom filter).
@@ -12,11 +13,47 @@ const BLOOM_THRESHOLD: usize = 1_000;
 /// Timeout for the initial gRPC handshake to verify the server is reachable.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Largest gRPC message the client sends or accepts.
+const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+
+/// A gRPC endpoint for the cache server at `server_url`.
+///
+/// `https://` URLs connect over TLS, trusting the system's certificate
+/// store (`SSL_CERT_FILE`, `/etc/ssl/certs`) and the bundled Mozilla roots.
+/// `http://` URLs connect over plaintext HTTP/2.
+pub fn endpoint(server_url: &str) -> color_eyre::Result<Endpoint> {
+    let endpoint = Endpoint::from_shared(server_url.to_owned())?;
+    if endpoint.uri().scheme_str() != Some("https") {
+        return Ok(endpoint);
+    }
+
+    // The system store can be empty (e.g. a minimal container), which
+    // tonic treats as an error; the bundled roots still work then.
+    match endpoint
+        .clone()
+        .tls_config(ClientTlsConfig::new().with_enabled_roots())
+    {
+        Ok(endpoint) => Ok(endpoint),
+        Err(e) => {
+            tracing::debug!("system certificates unavailable ({e}); using bundled roots only");
+            Ok(endpoint.tls_config(ClientTlsConfig::new().with_webpki_roots())?)
+        },
+    }
+}
+
+/// Connect a gRPC client to the cache server at `server_url`.
+pub async fn connect(server_url: &str) -> color_eyre::Result<CacheServiceClient<Channel>> {
+    let channel = endpoint(server_url)?.connect().await?;
+    Ok(CacheServiceClient::new(channel)
+        .max_decoding_message_size(MAX_MESSAGE_SIZE)
+        .max_encoding_message_size(MAX_MESSAGE_SIZE))
+}
+
 /// Check whether the cache server is reachable via a gRPC connect with a
 /// short timeout.  Returns `Ok(())` on success or an error describing why
 /// the server could not be reached.
 pub async fn check_server(server_url: &str) -> color_eyre::Result<()> {
-    let channel = tonic::transport::Channel::from_shared(server_url.to_owned())?
+    let channel = endpoint(server_url)?
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(CONNECT_TIMEOUT)
         .connect()
@@ -25,8 +62,8 @@ pub async fn check_server(server_url: &str) -> color_eyre::Result<()> {
     // Issue a trivial negotiate with empty want/have to confirm the service
     // is responding, not just that TCP connected.
     let mut client = CacheServiceClient::new(channel)
-        .max_decoding_message_size(64 * 1024 * 1024)
-        .max_encoding_message_size(64 * 1024 * 1024);
+        .max_decoding_message_size(MAX_MESSAGE_SIZE)
+        .max_encoding_message_size(MAX_MESSAGE_SIZE);
 
     let request = tonic::Request::new(NegotiateRequest {
         want: Vec::new(),
@@ -65,10 +102,7 @@ pub async fn negotiate_closure(
     want: Vec<String>,
     have: Vec<String>,
 ) -> color_eyre::Result<NegotiateResponse> {
-    let mut client = CacheServiceClient::connect(server_url.to_owned())
-        .await?
-        .max_decoding_message_size(64 * 1024 * 1024)
-        .max_encoding_message_size(64 * 1024 * 1024);
+    let mut client = connect(server_url).await?;
 
     let request = tonic::Request::new(NegotiateRequest {
         want,
@@ -91,10 +125,7 @@ pub async fn negotiate_with_target(
     have: Vec<String>,
     target: Option<&str>,
 ) -> color_eyre::Result<NegotiateResponse> {
-    let mut client = CacheServiceClient::connect(server_url.to_owned())
-        .await?
-        .max_decoding_message_size(64 * 1024 * 1024)
-        .max_encoding_message_size(64 * 1024 * 1024);
+    let mut client = connect(server_url).await?;
 
     let request = tonic::Request::new(NegotiateRequest {
         want,
@@ -121,10 +152,7 @@ pub async fn negotiate_chunks(
     have: Vec<String>,
     have_chunks: Vec<[u8; 32]>,
 ) -> color_eyre::Result<ChunkNegotiateResponse> {
-    let mut client = CacheServiceClient::connect(server_url.to_owned())
-        .await?
-        .max_decoding_message_size(64 * 1024 * 1024)
-        .max_encoding_message_size(64 * 1024 * 1024);
+    let mut client = connect(server_url).await?;
 
     let request = if have_chunks.len() > BLOOM_THRESHOLD {
         let mut bf = BloomFilter::new(have_chunks.len());
@@ -171,10 +199,7 @@ pub async fn stream_nars(
     server_url: &str,
     path_hashes: Vec<String>,
 ) -> color_eyre::Result<tonic::Streaming<NarChunk>> {
-    let mut client = CacheServiceClient::connect(server_url.to_owned())
-        .await?
-        .max_decoding_message_size(64 * 1024 * 1024)
-        .max_encoding_message_size(64 * 1024 * 1024);
+    let mut client = connect(server_url).await?;
 
     let request = tonic::Request::new(StreamNarsRequest { path_hashes });
     let response = client.stream_nars(request).await?;

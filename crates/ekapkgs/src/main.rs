@@ -22,6 +22,12 @@ use clap::{CommandFactory, Parser};
 fn main() -> color_eyre::Result<()> {
     color_eyre::install()?;
 
+    // tonic's TLS uses rustls' process-wide crypto provider. A workspace
+    // build also enables aws-lc-rs (for the server), and with two providers
+    // compiled in rustls can't pick one and panics, so pick ring here.
+    // Fails only if a provider is already installed, which is fine.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     // Dynamic completions: when the shell invokes us with COMPLETE=<shell>,
     // serve completions and exit. This must run before Cli::parse().
     clap_complete::CompleteEnv::with_factory(cli::Cli::command).complete();

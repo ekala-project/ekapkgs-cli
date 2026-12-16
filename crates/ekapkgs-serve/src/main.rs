@@ -545,6 +545,10 @@ fn build_http_router(
 
 fn main() -> color_eyre::Result<()> {
     enable_allocator_background_threads();
+    // rustls can't choose a crypto provider when more than one is compiled
+    // in, as in a workspace build where the client brings in ring, and the
+    // TLS listener then panics. Fails only if one is already installed.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all();
     if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
