@@ -44,14 +44,14 @@ ekapkgs system prune-boot-entries [--boot-mount /boot] [--gc] [--dry-run]
 ```bash
 ekapkgs system packages add <packages>... [--flake <flake>]
 ekapkgs system packages remove <packages>...
-ekapkgs system packages list [--json] [--verbose]
+ekapkgs system packages list [--json] [--provenance]
 ekapkgs system packages present <packages>...
 ekapkgs system packages missing <packages>...
 ekapkgs system packages export [-o file]
 ekapkgs system packages import <file> [--merge]
 ```
 
-System packages use `sudo nix profile install --profile /nix/var/nix/profiles/ekapkgs-system-packages`. Provenance metadata (added_at, added_by) is recorded with `--verbose` display.
+System packages use `sudo nix profile install --profile /nix/var/nix/profiles/ekapkgs-system-packages`. Provenance metadata (added_at, added_by) is shown with `--provenance`.
 
 ## Auto-rollback
 

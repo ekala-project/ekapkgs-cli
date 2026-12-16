@@ -374,7 +374,7 @@ fn cmd_packages(command: HomePackagesCommand) -> color_eyre::Result<()> {
         HomePackagesCommand::Remove { packages } => cmd_packages_remove(&packages),
         HomePackagesCommand::Present { packages } => cmd_packages_present(&packages),
         HomePackagesCommand::Missing { packages } => cmd_packages_missing(&packages),
-        HomePackagesCommand::List { json, verbose } => cmd_packages_list(json, verbose),
+        HomePackagesCommand::List { json, provenance } => cmd_packages_list(json, provenance),
         HomePackagesCommand::Export { output } => cmd_packages_export(output.as_deref()),
         HomePackagesCommand::Import { file, merge } => cmd_packages_import(&file, merge),
     }
