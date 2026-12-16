@@ -129,12 +129,9 @@ async fn download_single(
     entry: &PathManifestEntry,
     staging_dir: &Path,
 ) -> color_eyre::Result<()> {
-    let hash = entry
-        .store_path
-        .rsplit('/')
-        .next()
-        .and_then(|b| b.split('-').next())
-        .ok_or_else(|| color_eyre::eyre::eyre!("invalid store path: {}", entry.store_path))?;
+    // Check what the server sent before using it to name files.
+    let valid = crate::manifest_entry::validate(entry)?;
+    let hash = valid.hash;
 
     // Try delta download if available, fall back to full NAR.
     let nar_data = if !entry.delta_url.is_empty() && !entry.delta_base_hash.is_empty() {
@@ -157,19 +154,7 @@ async fn download_single(
         download_full_nar(client, base_url, &entry.url).await?
     };
 
-    // Write NAR file.
-    let nar_path = staging_dir.join(&entry.url);
-    if let Some(parent) = nar_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    tokio::fs::write(&nar_path, &nar_data).await?;
-
-    // Write narinfo file.
-    let narinfo_text = build_narinfo_text(entry);
-    let narinfo_path = staging_dir.join(format!("{hash}.narinfo"));
-    tokio::fs::write(&narinfo_path, narinfo_text).await?;
-
-    Ok(())
+    valid.stage(staging_dir, &nar_data).await
 }
 
 /// Download a full NAR via HTTP GET.
@@ -279,6 +264,15 @@ pub async fn stream_and_import(
 
         if chunk.last {
             if let Some(entry) = entry_by_hash.get(current_hash.as_str()) {
+                let valid = match crate::manifest_entry::validate(entry) {
+                    Ok(valid) => valid,
+                    Err(e) => {
+                        tracing::warn!("Skipping {current_hash}: {e}");
+                        current_buf.clear();
+                        continue;
+                    },
+                };
+
                 // If this is a delta, decompress using the base NAR as dictionary.
                 let nar_data = if current_is_delta && !entry.delta_base_hash.is_empty() {
                     match apply_delta(&current_buf, &entry.delta_base_hash).await {
@@ -293,15 +287,7 @@ pub async fn stream_and_import(
                     std::mem::take(&mut current_buf)
                 };
 
-                let nar_path = staging_dir.path().join(&entry.url);
-                if let Some(parent) = nar_path.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-                tokio::fs::write(&nar_path, &nar_data).await?;
-
-                let narinfo_text = build_narinfo_text(entry);
-                let narinfo_path = staging_dir.path().join(format!("{current_hash}.narinfo"));
-                tokio::fs::write(&narinfo_path, narinfo_text).await?;
+                valid.stage(staging_dir.path(), &nar_data).await?;
 
                 paths_received += 1;
             } else {

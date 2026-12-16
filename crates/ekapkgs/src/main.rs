@@ -7,6 +7,7 @@ mod commands;
 mod completions;
 mod config;
 mod download;
+mod manifest_entry;
 mod negotiate;
 mod package_validate;
 mod prefetch;
@@ -20,6 +21,12 @@ use clap::{CommandFactory, Parser};
 
 fn main() -> color_eyre::Result<()> {
     color_eyre::install()?;
+
+    // tonic's TLS uses rustls' process-wide crypto provider. A workspace
+    // build also enables aws-lc-rs (for the server), and with two providers
+    // compiled in rustls can't pick one and panics, so pick ring here.
+    // Fails only if a provider is already installed, which is fine.
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Dynamic completions: when the shell invokes us with COMPLETE=<shell>,
     // serve completions and exit. This must run before Cli::parse().

@@ -162,8 +162,13 @@ async fn get_narinfo(
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
 
-    // Build narinfo text from the manifest entry.
-    let narinfo = build_narinfo(&entry, hash);
+    // Nix fetches the NAR from `URL`, so don't pass on anything the
+    // upstream sent that could point elsewhere or add narinfo lines.
+    if let Err(e) = crate::manifest_entry::validate(&entry) {
+        tracing::warn!("Upstream sent an invalid entry for {hash}: {e}");
+        return (StatusCode::BAD_GATEWAY, "invalid upstream entry").into_response();
+    }
+    let narinfo = crate::download::build_narinfo_text(&entry);
 
     (
         StatusCode::OK,
@@ -213,43 +218,4 @@ async fn get_nar(State(state): State<Arc<ProxyState>>, Path(file): Path<String>)
             (StatusCode::BAD_GATEWAY, "upstream error").into_response()
         },
     }
-}
-
-/// Build a narinfo text string from a PathManifestEntry.
-fn build_narinfo(entry: &PathManifestEntry, hash: &str) -> String {
-    let refs: Vec<&str> = entry
-        .references
-        .iter()
-        .map(|r| r.rsplit('/').next().unwrap_or(r.as_str()))
-        .collect();
-
-    let compression = match entry.compression {
-        c if c == ekapkgs_protocol::ekapkgs::v1::Compression::Zstd as i32 => "zstd",
-        c if c == ekapkgs_protocol::ekapkgs::v1::Compression::Xz as i32 => "xz",
-        _ => "none",
-    };
-
-    let mut narinfo = String::new();
-    narinfo.push_str(&format!("StorePath: {}\n", entry.store_path));
-    narinfo.push_str(&format!("URL: {}\n", entry.url));
-    narinfo.push_str(&format!("Compression: {compression}\n"));
-    if !entry.file_hash.is_empty() {
-        narinfo.push_str(&format!("FileHash: {}\n", entry.file_hash));
-    }
-    if entry.file_size > 0 {
-        narinfo.push_str(&format!("FileSize: {}\n", entry.file_size));
-    }
-    narinfo.push_str(&format!("NarHash: {}\n", entry.nar_hash));
-    narinfo.push_str(&format!("NarSize: {}\n", entry.nar_size));
-    if !refs.is_empty() {
-        narinfo.push_str(&format!("References: {}\n", refs.join(" ")));
-    }
-    for sig in &entry.signatures {
-        narinfo.push_str(&format!("Sig: {sig}\n"));
-    }
-    if !entry.ca.is_empty() {
-        narinfo.push_str(&format!("CA: {}\n", entry.ca));
-    }
-    let _ = hash;
-    narinfo
 }
