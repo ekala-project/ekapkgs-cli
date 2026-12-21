@@ -1807,6 +1807,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "color-eyre",
+ "data-encoding",
  "ekapkgs-protocol",
  "ekapkgs-ui",
  "fastcdc",
