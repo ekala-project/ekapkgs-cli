@@ -659,10 +659,18 @@ async fn test_castore_push_pull_nar_e2e() {
         .unwrap();
     assert_eq!(resp.status(), 200);
 
-    // Push narinfo.
+    // Push narinfo. The castore checks it against the NAR it already has.
+    let nar_hash: String = {
+        use sha2::Digest;
+        sha2::Sha256::digest(&nar_data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
     let narinfo = format!(
         "StorePath: /nix/store/{hash}-test-1.0\nURL: nar/{hash}.nar\nCompression: none\nNarHash: \
-         sha256:aabbccdd\nNarSize: 200\nReferences: {hash}-test-1.0\n"
+         sha256:{nar_hash}\nNarSize: {}\nReferences: {hash}-test-1.0\n",
+        nar_data.len()
     );
     let resp = client
         .put(format!("{base}/{hash}.narinfo"))
@@ -682,7 +690,7 @@ async fn test_castore_push_pull_nar_e2e() {
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.unwrap();
     assert!(body.contains(&format!("StorePath: /nix/store/{hash}-test-1.0")));
-    assert!(body.contains("NarHash: sha256:aabbccdd"));
+    assert!(body.contains(&format!("NarHash: sha256:{nar_hash}")));
     // Should be re-signed by the server.
     assert!(body.contains("Sig: test-cache-1:"));
 

@@ -1725,6 +1725,17 @@ impl CastoreBackend {
         // If metadata already exists (put_narinfo was called first), update it
         // with the actual root node. Otherwise, store minimal metadata.
         if let Some(existing) = Self::load_metadata_with_conn(&tx, hash)? {
+            // The narinfo came first: the NAR must be the one it describes,
+            // or we'd serve a narinfo whose NarHash doesn't match its NAR.
+            let actual = format!("sha256:{nar_hash}");
+            if !same_nar(&existing.nar_hash, existing.nar_size, &actual, nar_size) {
+                color_eyre::eyre::bail!(
+                    "NAR for {hash} does not match its narinfo: narinfo has {} ({} bytes), \
+                     uploaded NAR is {actual} ({nar_size} bytes)",
+                    existing.nar_hash,
+                    existing.nar_size,
+                );
+            }
             Self::store_metadata_with_conn(&tx, hash, &existing, root_node)?;
         } else {
             let placeholder_info = NarInfo {
@@ -2430,6 +2441,30 @@ impl StorageBackend for CastoreBackend {
         if has_root {
             // Update metadata only — CAS data already exists (from put_nar).
             if let Some(root_node) = self.get_root_node(hash)? {
+                // If the NAR is already ingested, the stored hash and size
+                // were measured from it; the new narinfo must agree.
+                if root_node.node.is_some() {
+                    let db = self.acquire_reader();
+                    let existing = Self::load_metadata_with_conn(&db, hash)?;
+                    drop(db);
+                    if let Some(existing) = existing {
+                        if !same_nar(
+                            &existing.nar_hash,
+                            existing.nar_size,
+                            &narinfo.nar_hash,
+                            narinfo.nar_size,
+                        ) {
+                            color_eyre::eyre::bail!(
+                                "narinfo for {hash} does not match the stored NAR: narinfo has {} \
+                                 ({} bytes), stored NAR is {} ({} bytes)",
+                                narinfo.nar_hash,
+                                narinfo.nar_size,
+                                existing.nar_hash,
+                                existing.nar_size,
+                            );
+                        }
+                    }
+                }
                 self.store_metadata(hash, &narinfo, &root_node)?;
             }
         } else {
@@ -2741,6 +2776,18 @@ impl NarVisitor for CasIngest<'_> {
                 },
             )),
         })
+    }
+}
+
+/// Whether two (hash, size) pairs describe the same NAR. Hashes may be in any
+/// encoding nix uses; unparseable hashes never match.
+fn same_nar(a_hash: &str, a_size: u64, b_hash: &str, b_size: u64) -> bool {
+    match (
+        ekapkgs_nix::hash::parse(a_hash),
+        ekapkgs_nix::hash::parse(b_hash),
+    ) {
+        (Some(a), Some(b)) => a == b && a_size == b_size,
+        _ => false,
     }
 }
 
@@ -4584,21 +4631,98 @@ mod tests {
         backend.put_nar("nar/meta123.nar", &nar_data).unwrap();
 
         // Store narinfo.
-        let narinfo = "StorePath: /nix/store/meta123-test-1.0\nURL: nar/meta123.nar\nCompression: \
-                       none\nNarHash: sha256:deadbeef\nNarSize: 100\nReferences: meta123-test-1.0 \
-                       dep456-lib-1.0\nSig: key1:sig1==\n";
-        backend.put_narinfo("meta123", narinfo).unwrap();
+        let nar_hash = sha256_hex(&nar_data);
+        let narinfo = format!(
+            "StorePath: /nix/store/meta123-test-1.0\nURL: nar/meta123.nar\nCompression: \
+             none\nNarHash: sha256:{nar_hash}\nNarSize: {}\nReferences: meta123-test-1.0 \
+             dep456-lib-1.0\nSig: key1:sig1==\n",
+            nar_data.len()
+        );
+        backend.put_narinfo("meta123", &narinfo).unwrap();
 
         // Retrieve narinfo.
         let ni = backend.get_narinfo("meta123").unwrap().unwrap();
         assert_eq!(ni.store_path, "/nix/store/meta123-test-1.0");
-        assert_eq!(ni.nar_hash, "sha256:deadbeef");
+        assert_eq!(ni.nar_hash, format!("sha256:{nar_hash}"));
         assert_eq!(ni.references.len(), 2);
         assert!(ni.signatures.contains(&"key1:sig1==".to_string()));
 
         // has_narinfo.
         assert!(backend.has_narinfo("meta123").unwrap());
         assert!(!backend.has_narinfo("nonexistent").unwrap());
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn narinfo_text(hash: &str, nar_hash: &str, nar_size: usize) -> String {
+        format!(
+            "StorePath: /nix/store/{hash}-test-1.0\nURL: nar/{hash}.nar\nCompression: \
+             none\nNarHash: {nar_hash}\nNarSize: {nar_size}\nReferences: \n"
+        )
+    }
+
+    #[test]
+    fn narinfo_accepted_in_nix32_after_nar() {
+        let (_dir, backend) = setup_backend();
+        let nar_data = write_nar(&NarNode::Regular {
+            executable: false,
+            data: b"nix32 data".to_vec(),
+        });
+        backend.put_nar("nar/n32.nar", &nar_data).unwrap();
+
+        // nix copy writes NarHash as `sha256:<nix32>`; the placeholder from
+        // put_nar stored hex. They must compare equal.
+        let digest = sha2::Digest::finalize(sha2::Digest::chain_update(
+            <sha2::Sha256 as sha2::Digest>::new(),
+            &nar_data,
+        ));
+        let nix32 = ekapkgs_nix::hash::nix32_encode(&digest);
+        let narinfo = narinfo_text("n32", &format!("sha256:{nix32}"), nar_data.len());
+        backend.put_narinfo("n32", &narinfo).unwrap();
+    }
+
+    #[test]
+    fn narinfo_rejected_when_it_mismatches_stored_nar() {
+        let (_dir, backend) = setup_backend();
+        let nar_data = write_nar(&NarNode::Regular {
+            executable: false,
+            data: b"real data".to_vec(),
+        });
+        backend.put_nar("nar/bad1.nar", &nar_data).unwrap();
+
+        let wrong = sha256_hex(b"something else");
+        let narinfo = narinfo_text("bad1", &format!("sha256:{wrong}"), nar_data.len());
+        assert!(backend.put_narinfo("bad1", &narinfo).is_err());
+        // Wrong size, right hash.
+        let narinfo = narinfo_text(
+            "bad1",
+            &format!("sha256:{}", sha256_hex(&nar_data)),
+            nar_data.len() + 1,
+        );
+        assert!(backend.put_narinfo("bad1", &narinfo).is_err());
+    }
+
+    #[test]
+    fn nar_rejected_when_it_mismatches_narinfo() {
+        let (_dir, backend) = setup_backend();
+        let nar_data = write_nar(&NarNode::Regular {
+            executable: false,
+            data: b"uploaded data".to_vec(),
+        });
+        let wrong = sha256_hex(b"something else");
+        let narinfo = narinfo_text("bad2", &format!("sha256:{wrong}"), nar_data.len());
+        backend.put_narinfo("bad2", &narinfo).unwrap();
+
+        assert!(backend.put_nar("nar/bad2.nar", &nar_data).is_err());
+        // The rejected upload must not have attached a root node.
+        let root = backend.get_root_node("bad2").unwrap();
+        assert!(root.is_none_or(|r| r.node.is_none()));
     }
 
     /// Generate a repeating byte pattern large enough to produce a disk chunk (>1K).

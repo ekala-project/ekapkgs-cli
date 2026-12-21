@@ -3,10 +3,10 @@
 //! Negotiates at the chunk level with the server, downloads only missing
 //! chunks, reassembles NARs locally, and imports into the nix store.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ekapkgs_nix::nar::write_nar_streaming;
-use ekapkgs_protocol::ekapkgs::v1::PathManifestEntry;
+use ekapkgs_protocol::ekapkgs::v1::{B3Digest, ChunkDownload, PathManifestEntry};
 use futures::StreamExt;
 
 use crate::chunk_store::ChunkStore;
@@ -14,8 +14,9 @@ use crate::chunk_store::ChunkStore;
 /// Attempt a CAS-based pull for the given paths.
 ///
 /// Returns `Ok(true)` if the CAS pull succeeded and all paths were imported.
-/// Returns `Ok(false)` if the server does not support chunk-level negotiation
-/// (the caller should fall back to NAR streaming or HTTP downloads).
+/// Returns `Ok(false)` if the server does not support chunk-level negotiation,
+/// or if some paths could not be reassembled (the caller should fall back to
+/// NAR streaming or HTTP downloads, which skip paths already imported here).
 /// Returns `Err` on actual failures.
 pub async fn cas_pull(
     server_url: &str,
@@ -29,6 +30,7 @@ pub async fn cas_pull(
 
     // 2. Gather local chunk digests for the negotiation request.
     let have_chunks = store.all_chunk_digests()?;
+    let have_set: HashSet<[u8; 32]> = have_chunks.iter().copied().collect();
     let have_count = have_chunks.len();
     if have_count > 0 {
         tracing::debug!("Local chunk store has {have_count} chunks");
@@ -60,18 +62,33 @@ pub async fn cas_pull(
     store.index_response(&response)?;
 
     // 5. Download missing chunks in parallel.
-    let missing_count = response.missing_chunks.len();
+    //
+    // With a bloom filter, the server leaves out chunks that hit a false
+    // positive even though we don't have them. Find those from the
+    // file-chunk mappings and fetch them too, or their paths can't be
+    // reassembled.
+    let mut to_download = response.missing_chunks.clone();
+    let omitted = omitted_chunks(&response, &have_set);
+    if !omitted.is_empty() {
+        tracing::debug!(
+            "Server omitted {} chunks we lack (bloom false positives); fetching them",
+            omitted.len()
+        );
+        to_download.extend(omitted);
+    }
+    let missing_count = to_download.len();
+    let total_size: u64 = to_download.iter().map(|c| c.size).sum();
     if missing_count > 0 {
         tracing::info!(
             "Downloading {missing_count} chunks ({} total)",
-            ekapkgs_ui::format::format_bytes(response.total_chunk_size),
+            ekapkgs_ui::format::format_bytes(total_size),
         );
 
-        let bar = ekapkgs_ui::progress::download_bar(response.total_chunk_size);
+        let bar = ekapkgs_ui::progress::download_bar(total_size);
         let http_client = reqwest::Client::new();
         let base_url = server_url.trim_end_matches('/');
 
-        let results = futures::stream::iter(response.missing_chunks.iter())
+        let results = futures::stream::iter(to_download.iter())
             .map(|chunk| {
                 let client = http_client.clone();
                 let base = base_url.to_owned();
@@ -158,17 +175,20 @@ pub async fn cas_pull(
         .collect();
 
     let mut reassembled = 0u64;
+    let mut skipped = 0u64;
     let reassembly_bar =
         ekapkgs_ui::progress::item_bar(response.path_mappings.len() as u64, "paths");
 
     for mapping in &response.path_mappings {
         let hash = &mapping.store_path_hash;
         let Some(root_node) = &mapping.root_node else {
+            skipped += 1;
             reassembly_bar.inc(1);
             continue;
         };
         let Some(entry) = entry_by_hash.get(hash.as_str()) else {
             tracing::warn!("No manifest entry for CAS path {hash}, skipping");
+            skipped += 1;
             reassembly_bar.inc(1);
             continue;
         };
@@ -186,6 +206,7 @@ pub async fn cas_pull(
                 Ok(()) => buf,
                 Err(e) => {
                     tracing::warn!("NAR reassembly failed for {hash}: {e}");
+                    skipped += 1;
                     reassembly_bar.inc(1);
                     continue;
                 },
@@ -199,6 +220,7 @@ pub async fn cas_pull(
             tracing::warn!(
                 "NAR hash mismatch for {hash} after CAS reassembly, skipping (will fall back)"
             );
+            skipped += 1;
             reassembly_bar.inc(1);
             continue;
         }
@@ -240,19 +262,164 @@ pub async fn cas_pull(
         }
     }
 
+    if skipped > 0 {
+        tracing::warn!(
+            "{skipped} paths could not be reassembled from CAS chunks, falling back for them"
+        );
+        return Ok(false);
+    }
     Ok(true)
 }
 
 /// Verify that the sha256 hash of `nar_bytes` matches the expected
-/// `nar_hash` string (format: `sha256:hexdigest`).
+/// `nar_hash`, in any encoding nix uses (`sha256:<nix32|hex|base64>` or SRI).
+///
+/// Fails closed: an unparseable hash or a non-sha256 algorithm is a mismatch,
+/// so the path falls back to a download that nix verifies itself.
 fn verify_nar_hash(nar_bytes: &[u8], expected: &str) -> bool {
-    let Some(expected_hex) = expected.strip_prefix("sha256:") else {
-        // Unknown hash algorithm — skip verification rather than rejecting.
-        return true;
+    let Some(expected) = ekapkgs_nix::hash::parse(expected) else {
+        tracing::warn!("Unrecognised NAR hash {expected:?}, not trusting CAS reassembly");
+        return false;
     };
+    if expected.algo != "sha256" {
+        tracing::warn!("Unsupported NAR hash algorithm {}", expected.algo);
+        return false;
+    }
 
     use sha2::Digest;
-    let actual = sha2::Sha256::digest(nar_bytes);
-    let actual_hex: String = actual.iter().map(|b| format!("{b:02x}")).collect();
-    actual_hex == expected_hex
+    sha2::Sha256::digest(nar_bytes).as_slice() == expected.digest.as_slice()
+}
+
+/// Chunks the reassembly needs that we neither have nor were told to
+/// download.
+///
+/// When the client sends a bloom filter, any chunk that is a false positive
+/// in it is treated as present by the server and left out of
+/// `missing_chunks`. These are fetched from the same `cas/chunk/{hex}`
+/// endpoint the server uses for `missing_chunks`.
+fn omitted_chunks(
+    response: &ekapkgs_protocol::ekapkgs::v1::ChunkNegotiateResponse,
+    have: &HashSet<[u8; 32]>,
+) -> Vec<ChunkDownload> {
+    let mut seen: HashSet<[u8; 32]> = response
+        .missing_chunks
+        .iter()
+        .filter_map(|c| c.digest.as_ref()?.digest.as_slice().try_into().ok())
+        .collect();
+    let mut out = Vec::new();
+    for chunk in response.file_chunk_mappings.iter().flat_map(|m| &m.chunks) {
+        let Some(digest) = chunk.digest.as_ref() else {
+            continue;
+        };
+        let Ok(d) = <[u8; 32]>::try_from(digest.digest.as_slice()) else {
+            continue;
+        };
+        if have.contains(&d) || !seen.insert(d) {
+            continue;
+        }
+        let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+        out.push(ChunkDownload {
+            digest: Some(B3Digest { digest: d.to_vec() }),
+            size: chunk.size,
+            url: format!("cas/chunk/{hex}"),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use ekapkgs_protocol::ekapkgs::v1::{ChunkMeta, ChunkNegotiateResponse, FileChunkMapping};
+
+    use super::*;
+
+    fn meta(d: u8, size: u64) -> ChunkMeta {
+        ChunkMeta {
+            digest: Some(B3Digest {
+                digest: vec![d; 32],
+            }),
+            size,
+        }
+    }
+
+    fn download(d: u8) -> ChunkDownload {
+        ChunkDownload {
+            digest: Some(B3Digest {
+                digest: vec![d; 32],
+            }),
+            size: 1,
+            url: String::new(),
+        }
+    }
+
+    #[test]
+    fn omitted_chunks_finds_bloom_false_positives() {
+        // File needs chunks 1..=4 (chunk 2 twice). We have 1, the server sends
+        // 3, so 2 and 4 were omitted (false positives in our bloom filter).
+        let response = ChunkNegotiateResponse {
+            missing_chunks: vec![download(3)],
+            file_chunk_mappings: vec![
+                FileChunkMapping {
+                    file_digest: Some(B3Digest {
+                        digest: vec![9; 32],
+                    }),
+                    chunks: vec![meta(1, 10), meta(2, 20), meta(3, 30)],
+                },
+                FileChunkMapping {
+                    file_digest: Some(B3Digest {
+                        digest: vec![8; 32],
+                    }),
+                    chunks: vec![meta(2, 20), meta(4, 40)],
+                },
+            ],
+            ..Default::default()
+        };
+        let have: HashSet<[u8; 32]> = [[1u8; 32]].into_iter().collect();
+
+        let omitted = omitted_chunks(&response, &have);
+        let digests: Vec<u8> = omitted
+            .iter()
+            .map(|c| c.digest.as_ref().unwrap().digest[0])
+            .collect();
+        assert_eq!(digests, vec![2, 4]);
+        assert_eq!(omitted[0].size, 20);
+        assert_eq!(omitted[0].url, format!("cas/chunk/{}", "02".repeat(32)));
+    }
+
+    #[test]
+    fn omitted_chunks_empty_when_server_sent_everything() {
+        let response = ChunkNegotiateResponse {
+            missing_chunks: vec![download(2)],
+            file_chunk_mappings: vec![FileChunkMapping {
+                file_digest: None,
+                chunks: vec![meta(1, 10), meta(2, 20)],
+            }],
+            ..Default::default()
+        };
+        let have: HashSet<[u8; 32]> = [[1u8; 32]].into_iter().collect();
+        assert!(omitted_chunks(&response, &have).is_empty());
+    }
+
+    #[test]
+    fn verify_nar_hash_accepts_all_nix_encodings() {
+        use sha2::Digest;
+        let nar = b"nix-archive-1 test";
+        let digest = sha2::Sha256::digest(nar);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let nix32 = ekapkgs_nix::hash::nix32_encode(&digest);
+        let sri = format!("sha256-{}", data_encoding::BASE64.encode(digest.as_slice()));
+
+        assert!(verify_nar_hash(nar, &format!("sha256:{hex}")));
+        assert!(verify_nar_hash(nar, &format!("sha256:{nix32}")));
+        assert!(verify_nar_hash(nar, &sri));
+    }
+
+    #[test]
+    fn verify_nar_hash_fails_closed() {
+        let nar = b"nix-archive-1 test";
+        assert!(!verify_nar_hash(nar, &format!("sha256:{}", "0".repeat(64))));
+        assert!(!verify_nar_hash(nar, "sha256:garbage"));
+        assert!(!verify_nar_hash(nar, "blake3:abc"));
+        assert!(!verify_nar_hash(nar, ""));
+    }
 }

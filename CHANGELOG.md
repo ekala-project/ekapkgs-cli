@@ -4,6 +4,9 @@
 
 ### Client
 
+- CAS pulls fetch chunks the server left out because of bloom filter false positives; the affected paths used to be skipped silently
+  - A CAS pull that cannot rebuild every path reports it, so the remaining paths fall back to NAR streaming
+  - Reassembled NARs are checked against `NarHash` in every form Nix writes (`sha256:` nix32, hex or base64, and SRI); nix32 hashes from `nix copy` always failed the check, and SRI hashes were not checked at all
 - `lease grant` and `lease connect` lend a machine's Nix builder to another machine for a fixed time, over iroh, without SSH or open ports
   - `lease grant` prints a one-time ticket; the borrower's builds run there as an untrusted Nix client in the sandbox
   - `lease connect -- <command>` runs the command with the lease as its builder; without a command it prints a `--builders` argument
@@ -111,6 +114,7 @@
 
 ### Server
 
+- The castore checks a NAR against its narinfo's `NarHash` and `NarSize`, whichever is uploaded first, and rejects the upload on a mismatch; mismatched narinfos used to be kept and served
 - Much lower server memory use (measured with 8 NARs, 7.8 GB, uploaded 4 at a time: peak RSS 10.4 GiB → 84 MiB, idle 3.0 GiB → 60 MiB)
   - NAR uploads are streamed into the castore: files are chunked and stored as they arrive and only row metadata is kept until one short commit, instead of holding the whole NAR twice. The write lock is held only for that commit
   - Uses jemalloc with background purge threads; glibc malloc never returned freed upload buffers to the kernel
