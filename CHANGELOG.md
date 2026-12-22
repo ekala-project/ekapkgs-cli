@@ -141,6 +141,7 @@
 
 ### Infrastructure
 
+- Relicensed from MPL-2.0 to `MIT OR Apache-2.0`; every crate now declares the workspace licence, and `LICENSE-MIT` and `LICENSE-APACHE` are included
 - The iets package declares `pkg-config` and `zstd`, so it builds against nixos-unstable, whose cargo setup hook makes `zstd-sys` link the system zstd
 
 ## 0.1.0
