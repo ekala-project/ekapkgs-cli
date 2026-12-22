@@ -55,6 +55,16 @@ fn cargo_bin(name: &str) -> PathBuf {
     path
 }
 
+/// Hex sha256 of a NAR, for narinfos pushed to the castore (which checks
+/// `NarHash` and `NarSize` against the NAR it stores).
+fn nar_sha256_hex(nar: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(nar)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Wait for the server to write its actual port to a file, then return it.
 /// The server binds to port 0 and writes the real port to `EKAPKGS_PORT_FILE`.
 /// This avoids the TOCTOU race of `find_free_port()`.
@@ -660,13 +670,7 @@ async fn test_castore_push_pull_nar_e2e() {
     assert_eq!(resp.status(), 200);
 
     // Push narinfo. The castore checks it against the NAR it already has.
-    let nar_hash: String = {
-        use sha2::Digest;
-        sha2::Sha256::digest(&nar_data)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    };
+    let nar_hash = nar_sha256_hex(&nar_data);
     let narinfo = format!(
         "StorePath: /nix/store/{hash}-test-1.0\nURL: nar/{hash}.nar\nCompression: none\nNarHash: \
          sha256:{nar_hash}\nNarSize: {}\nReferences: {hash}-test-1.0\n",
@@ -739,6 +743,8 @@ async fn test_castore_chunk_endpoint() {
 
     // Push a NAR to populate chunks.
     let nar_data = build_test_nar(b"chunk endpoint test data");
+    let nar_hash = nar_sha256_hex(&nar_data);
+    let nar_size = nar_data.len();
     let resp = client
         .put(format!("{base}/nar/{HASH_CHK}.nar"))
         .header("Authorization", "Bearer test_token_writer")
@@ -751,7 +757,7 @@ async fn test_castore_chunk_endpoint() {
     // Push narinfo.
     let narinfo = format!(
         "StorePath: /nix/store/{HASH_CHK}-test-1.0\nURL: nar/{HASH_CHK}.nar\nCompression: \
-         none\nNarHash: sha256:112233\nNarSize: 100\n"
+         none\nNarHash: sha256:{nar_hash}\nNarSize: {nar_size}\n"
     );
     let resp = client
         .put(format!("{base}/{HASH_CHK}.narinfo"))
@@ -938,7 +944,9 @@ async fn test_stream_nars_castore() {
 
     let narinfo = format!(
         "StorePath: /nix/store/{HASH_CAS}-test-1.0\nURL: nar/{HASH_CAS}.nar\nCompression: \
-         none\nNarHash: sha256:ccdd\nNarSize: 100\n"
+         none\nNarHash: sha256:{}\nNarSize: {}\n",
+        nar_sha256_hex(&nar_data),
+        nar_data.len()
     );
     let resp = client
         .put(format!("{base}/{HASH_CAS}.narinfo"))
