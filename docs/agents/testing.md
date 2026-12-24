@@ -10,7 +10,7 @@ cargo test --workspace
 
 ## Integration Tests
 
-The `ekapkgs-integration-tests` crate (`crates/ekapkgs-integration-tests/`) holds the test targets below and a support library (`src/lib.rs`). The binaries come from other crates, so run `cargo build --workspace` first; `cargo_bin` panics with that hint if one is missing.
+The `ekapkgs-integration-tests` crate (`crates/ekapkgs-integration-tests/`) holds four test targets and a support library (`src/lib.rs`). The binaries come from other crates, so run `cargo build --workspace` first; `cargo_bin` panics with that hint if one is missing.
 
 ```bash
 cargo build --workspace
@@ -23,6 +23,7 @@ cargo test -p ekapkgs-integration-tests --test cli_surface  # one target
 | `integration` | `src/integration.rs` | no | `ekapkgs-serve` gRPC and HTTP endpoints, with temp caches and keys/tokens generated on the fly |
 | `cli_surface` | `src/cli_surface.rs` | no | every verb's bare invocation, unknown flag and help, against the mock nix; argv routing |
 | `fresh_env` | `src/fresh_env_tests.rs` | yes | the client cold path in a fresh store: build/run/shell, host isolation, negotiated download |
+| `parity` | `src/parity.rs` | yes | `ekapkgs run`/`shell`/`build` vs the `nix` commands they wrap: exit code and stdout |
 
 Tests that need a real nix start with `require_real_nix!()`. Without a working `nix` on `PATH`, or with `EKAPKGS_SKIP_REAL_NIX=1`, they print one `SKIP <test>: ...` line to stderr and pass.
 
