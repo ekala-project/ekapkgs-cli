@@ -25,5 +25,9 @@ rand = "0.8"
 name = "integration"
 path = "src/integration.rs"
 
+[[test]]
+name = "cli_surface"
+path = "src/cli_surface.rs"
+
 [lints]
 workspace = true

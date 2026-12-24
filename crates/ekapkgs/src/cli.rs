@@ -24,7 +24,9 @@ pub struct Cli {
 pub enum Command {
     /// Build a nix package.
     Build {
-        /// The installable to build (e.g., `nixpkgs#hello`).
+        /// The installable to build (e.g., `nixpkgs#hello`; default: `.`,
+        /// as for `nix build`).
+        #[arg(default_value = ".")]
         installable: String,
 
         /// Extra arguments passed through to nix.
@@ -34,7 +36,9 @@ pub enum Command {
 
     /// Run a nix package.
     Run {
-        /// The installable to run (e.g., `nixpkgs#hello`).
+        /// The installable to run (e.g., `nixpkgs#hello`; default: `.`, as
+        /// for `nix run`).
+        #[arg(default_value = ".")]
         installable: String,
 
         /// Extra arguments passed through to nix / the program.

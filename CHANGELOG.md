@@ -4,6 +4,7 @@
 
 ### Client
 
+- `build` and `run` default to `.` when no installable is given, like `nix build` and `nix run`; they required one (`develop` already defaulted to `.`)
 - CAS pulls fetch chunks the server left out because of bloom filter false positives; the affected paths used to be skipped silently
   - A CAS pull that cannot rebuild every path reports it, so the remaining paths fall back to NAR streaming
   - Reassembled NARs are checked against `NarHash` in every form Nix writes (`sha256:` nix32, hex or base64, and SRI); nix32 hashes from `nix copy` always failed the check, and SRI hashes were not checked at all
