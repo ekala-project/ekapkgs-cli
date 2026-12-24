@@ -33,5 +33,9 @@ path = "src/cli_surface.rs"
 name = "fresh_env"
 path = "src/fresh_env_tests.rs"
 
+[[test]]
+name = "parity"
+path = "src/parity.rs"
+
 [lints]
 workspace = true
