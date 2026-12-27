@@ -170,16 +170,7 @@ fn cmd_status(cache_name: Option<&str>) -> color_eyre::Result<()> {
         );
     }
 
-    if response.gc_runs > 0 {
-        println!();
-        println!("Garbage collection:");
-        println!("  GC runs: {}", response.gc_runs);
-        println!("  Paths evicted: {}", response.gc_paths_evicted);
-        println!(
-            "  Bytes freed: {}",
-            ekapkgs_ui::format::format_bytes(response.gc_bytes_freed)
-        );
-    }
+    print_gc(&response);
 
     if let Some(memory) = &response.memory {
         println!();
@@ -187,6 +178,152 @@ fn cmd_status(cache_name: Option<&str>) -> color_eyre::Result<()> {
     }
 
     Ok(())
+}
+
+/// Print GC configuration, state, and eviction rates.
+fn print_gc(response: &ekapkgs_protocol::ekapkgs::v1::CacheStatusResponse) {
+    use ekapkgs_ui::format::{format_bytes as fb, format_duration_secs as fd};
+
+    let has_gc_backend = matches!(response.backend.as_str(), "castore" | "filesystem");
+    let counters = |indent: &str| {
+        if response.gc_runs > 0 {
+            println!(
+                "{indent}Since server start: {} runs, {} paths, {} evicted",
+                response.gc_runs,
+                response.gc_paths_evicted,
+                fb(response.gc_bytes_freed)
+            );
+        }
+    };
+
+    let Some(gc) = response.gc.as_ref().filter(|g| g.enabled) else {
+        if response.gc.is_none() {
+            // Older server: only the counters are available.
+            if response.gc_runs > 0 {
+                println!();
+                println!("Garbage collection:");
+                counters("  ");
+            }
+        } else if has_gc_backend {
+            println!();
+            println!("Garbage collection: disabled (no [storage.gc] in the server config)");
+        }
+        return;
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let ago = |t: u64| format!("{} ago", fd(now.saturating_sub(t)));
+    let pct = |part: u64, whole: u64| {
+        if whole == 0 {
+            0.0
+        } else {
+            part as f64 / whole as f64 * 100.0
+        }
+    };
+
+    println!();
+    println!("Garbage collection:");
+    println!(
+        "  Max size: {}, evicts down to {} (rotates ~{} per run)",
+        fb(gc.max_size),
+        fb(gc.target_size),
+        fb(gc.max_size.saturating_sub(gc.target_size)),
+    );
+    println!(
+        "  Checked every {}; size is {}",
+        fd(gc.interval_secs),
+        gc.size_measure
+    );
+
+    if gc.last_check_unix == 0 {
+        println!("  Current size: not checked yet");
+    } else if gc.last_error.is_empty() || gc.current_size > 0 {
+        let size = gc.current_size;
+        let room = if size <= gc.max_size {
+            format!("{} until GC", fb(gc.max_size - size))
+        } else {
+            format!("{} over the limit", fb(size - gc.max_size))
+        };
+        println!(
+            "  Current size: {} ({:.0}% of max, {room}; checked {})",
+            fb(size),
+            pct(size, gc.max_size),
+            ago(gc.last_check_unix),
+        );
+    }
+
+    if gc.last_run_unix == 0 {
+        println!("  Last run: none since server start");
+    } else {
+        println!(
+            "  Last run: {}, evicted {} paths / {} in {:.1}s ({} -> {})",
+            ago(gc.last_run_unix),
+            gc.last_run_paths_evicted,
+            fb(gc.last_run_bytes_freed),
+            gc.last_run_duration_ms as f64 / 1000.0,
+            fb(gc.last_run_size_before),
+            fb(gc.last_run_size_after),
+        );
+    }
+
+    // Eviction over trailing windows. The history may span less than the
+    // window on a new server; say so instead of implying a full window.
+    let window = |label: &str, window_secs: u64, covered: u64| {
+        if covered >= window_secs {
+            format!("last {label}")
+        } else {
+            format!("last {} of history", fd(covered))
+        }
+    };
+    // With under a day of history both windows cover the same span, so only
+    // the 7d line (which has the path count and rate) is printed.
+    if gc.bytes_freed_24h_covered_secs >= 86_400 {
+        println!("  Evicted (last 24h): {}", fb(gc.bytes_freed_24h));
+    }
+    let covered = gc.bytes_freed_7d_covered_secs;
+    if covered > 0 {
+        let mut line = format!(
+            "  Evicted ({}): {}, {} paths",
+            window("7d", 7 * 86_400, covered),
+            fb(gc.bytes_freed_7d),
+            gc.paths_evicted_7d,
+        );
+        // A rate from less than an hour of history is noise.
+        if covered >= 3600 && gc.bytes_freed_7d > 0 {
+            let per_day = gc.bytes_freed_7d as f64 * 86_400.0 / covered as f64;
+            line.push_str(&format!("; ~{}/day", fb(per_day as u64)));
+            let size = if gc.current_size > 0 {
+                gc.current_size
+            } else {
+                gc.target_size
+            };
+            let turnover_secs = size as f64 / per_day * 86_400.0;
+            line.push_str(&format!(
+                ", full turnover every ~{}",
+                fd(turnover_secs as u64)
+            ));
+        }
+        println!("{line}");
+    }
+    counters("  ");
+
+    if response.backend == "castore" && response.pack_bytes > 0 {
+        println!(
+            "  Unreclaimed pack bytes: {} of {} in packs ({:.1}%; packs are never compacted)",
+            fb(response.pack_dead_bytes),
+            fb(response.pack_bytes),
+            pct(response.pack_dead_bytes, response.pack_bytes),
+        );
+    }
+    if !gc.blocked_reason.is_empty() {
+        println!("  Not at target: {}", gc.blocked_reason);
+    }
+    if !gc.last_error.is_empty() {
+        println!("  Last check failed: {}", gc.last_error);
+    }
 }
 
 /// Print the server's memory totals and per-structure breakdown.

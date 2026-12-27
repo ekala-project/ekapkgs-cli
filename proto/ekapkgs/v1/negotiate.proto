@@ -136,13 +136,67 @@ message CacheStatusResponse {
   uint64 logical_bytes_zstd1 = 16 [deprecated = true];
   uint64 logical_bytes_zstd9 = 17 [deprecated = true];
 
-  // GC information.
+  // GC information. Counters since the server started.
   uint64 gc_runs = 8;
   uint64 gc_paths_evicted = 9;
   uint64 gc_bytes_freed = 10;
 
   // Server memory usage, for diagnosing high RSS.
   MemoryStats memory = 18;
+
+  // GC configuration and state. Unset when the server predates this field.
+  GcStatus gc = 19;
+
+  // Pack file usage (castore only). GC removes chunk rows but never rewrites
+  // packs, so evicted small chunks stay on disk as dead bytes.
+  // Total size of all pack files on disk.
+  uint64 pack_bytes = 20;
+  // Bytes in pack files that no chunk row points at (approximate: records
+  // being written by an in-progress upload count as dead until it commits).
+  uint64 pack_dead_bytes = 21;
+}
+
+message GcStatus {
+  // False when the storage backend has no `[storage.gc]` section. The other
+  // fields are then unset.
+  bool enabled = 1;
+  // GC runs when `current_size` exceeds this.
+  uint64 max_size = 2;
+  // A run evicts least-recently-used paths until the size is at or below
+  // this, so each run rotates out roughly `max_size - target_size` bytes.
+  uint64 target_size = 3;
+  // How often the size is checked.
+  uint64 interval_secs = 4;
+  // What `current_size` measures, e.g. "chunk bytes before compression".
+  string size_measure = 5;
+  // Size at the last check (0 before the first check).
+  uint64 current_size = 6;
+  // Unix time of the last size check (0 = not checked yet).
+  uint64 last_check_unix = 7;
+
+  // The last run that evicted something (unset fields = no run yet).
+  uint64 last_run_unix = 8;
+  uint64 last_run_duration_ms = 9;
+  uint64 last_run_paths_evicted = 10;
+  uint64 last_run_bytes_freed = 11;
+  // Size before and after the last run.
+  uint64 last_run_size_before = 12;
+  uint64 last_run_size_after = 13;
+
+  // Why the last check didn't evict although the size was over the limit,
+  // e.g. a backfill in progress or every path pinned by references.
+  string blocked_reason = 14;
+  // Error from the last check, empty when it succeeded.
+  string last_error = 15;
+
+  // Bytes evicted over trailing windows, from the hourly history snapshots
+  // (so they survive restarts). `*_covered_secs` is how much of the window
+  // the history actually spans; it is less than the window on a new server.
+  uint64 bytes_freed_24h = 16;
+  uint64 bytes_freed_24h_covered_secs = 17;
+  uint64 bytes_freed_7d = 18;
+  uint64 bytes_freed_7d_covered_secs = 19;
+  uint64 paths_evicted_7d = 20;
 }
 
 message MemoryStats {

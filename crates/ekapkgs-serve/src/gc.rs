@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, params};
 use tokio::sync::mpsc;
@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use crate::storage::castore::CastoreBackend;
 
 /// Parsed GC configuration with sizes as bytes.
+#[derive(Clone, Copy)]
 pub struct GcConfig {
     pub max_size: u64,
     pub target_size: u64,
@@ -36,9 +37,100 @@ pub struct GcMetrics {
 /// batched and flushed to SQLite periodically by a background task.
 pub struct GcTracker {
     event_tx: mpsc::UnboundedSender<GcEvent>,
+    config: GcConfig,
+    size_measure: &'static str,
+    state: Arc<Mutex<GcState>>,
+}
+
+/// One GC run that evicted paths.
+#[derive(Clone)]
+pub struct GcRun {
+    pub finished_unix: u64,
+    pub duration: Duration,
+    pub paths_evicted: u64,
+    pub bytes_freed: u64,
+    pub size_before: u64,
+    pub size_after: u64,
+}
+
+/// What the GC loop saw at its last check, for `CacheStatus`.
+#[derive(Clone, Default)]
+pub struct GcState {
+    /// Unix time of the last size check.
+    pub last_check_unix: Option<u64>,
+    /// Size at the last check, as the GC measures it.
+    pub current_size: Option<u64>,
+    pub last_run: Option<GcRun>,
+    /// Why the last check didn't evict although over the limit.
+    pub blocked_reason: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl GcState {
+    fn checked(&mut self, size: u64) {
+        self.last_check_unix = Some(now_unix());
+        self.current_size = Some(size);
+        self.blocked_reason = None;
+        self.last_error = None;
+    }
+}
+
+/// What a check found, recorded into `GcState`.
+enum CheckOutcome {
+    UnderLimit { size: u64 },
+    Blocked { size: u64, reason: String },
+    Ran { run: GcRun, blocked: Option<String> },
+}
+
+fn record_outcome(state: &Mutex<GcState>, result: color_eyre::Result<CheckOutcome>) {
+    let mut st = state.lock().expect("gc state lock");
+    match result {
+        Ok(CheckOutcome::UnderLimit { size }) => st.checked(size),
+        Ok(CheckOutcome::Blocked { size, reason }) => {
+            st.checked(size);
+            st.blocked_reason = Some(reason);
+        },
+        Ok(CheckOutcome::Ran { run, blocked }) => {
+            st.checked(run.size_after);
+            st.blocked_reason = blocked;
+            st.last_run = Some(run);
+        },
+        Err(e) => {
+            st.last_check_unix = Some(now_unix());
+            st.last_error = Some(e.to_string());
+        },
+    }
 }
 
 impl GcTracker {
+    fn new(
+        config: GcConfig,
+        size_measure: &'static str,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<GcEvent>) {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let tracker = Arc::new(Self {
+            event_tx,
+            config,
+            size_measure,
+            state: Arc::new(Mutex::new(GcState::default())),
+        });
+        (tracker, event_rx)
+    }
+
+    pub fn config(&self) -> GcConfig {
+        self.config
+    }
+
+    /// What the size compared against `max_size` measures.
+    pub fn size_measure(&self) -> &'static str {
+        self.size_measure
+    }
+
+    /// A copy of the state at the last check.
+    pub fn state(&self) -> GcState {
+        self.state.lock().expect("gc state lock").clone()
+    }
+
     /// Record that a store path hash was accessed. Non-blocking.
     pub fn record_access(&self, hash: &str) {
         let _ = self.event_tx.send(GcEvent::Access {
@@ -65,28 +157,15 @@ pub fn init(
     create_tables(&conn)?;
     drop(conn);
 
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let tracker = Arc::new(GcTracker { event_tx });
-
-    let max_size = config.max_size;
-    let target_size = config.target_size;
-    let gc_interval = config.gc_interval;
+    let (tracker, event_rx) = GcTracker::new(config, "NAR and narinfo file bytes");
 
     // Spawn the event flush + GC loop.
     let db = db_path.clone();
     let root = cache_root.to_path_buf();
     let metrics = gc_metrics;
+    let state = Arc::clone(&tracker.state);
     tokio::spawn(async move {
-        gc_loop(
-            event_rx,
-            db,
-            root,
-            max_size,
-            target_size,
-            gc_interval,
-            metrics,
-        )
-        .await;
+        gc_loop(event_rx, db, root, config, metrics, state).await;
     });
 
     // Spawn the initial scan.
@@ -114,24 +193,12 @@ pub fn init_cas(
     config: GcConfig,
     gc_metrics: Option<GcMetrics>,
 ) -> Arc<GcTracker> {
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let tracker = Arc::new(GcTracker { event_tx });
-
-    let max_size = config.max_size;
-    let target_size = config.target_size;
-    let gc_interval = config.gc_interval;
+    let (tracker, event_rx) = GcTracker::new(config, "chunk bytes before compression");
     let metrics = gc_metrics;
+    let state = Arc::clone(&tracker.state);
 
     tokio::spawn(async move {
-        cas_gc_loop(
-            event_rx,
-            backend,
-            max_size,
-            target_size,
-            gc_interval,
-            metrics,
-        )
-        .await;
+        cas_gc_loop(event_rx, backend, config, metrics, state).await;
     });
 
     tracker
@@ -143,12 +210,11 @@ pub fn init_cas(
 async fn cas_gc_loop(
     mut event_rx: mpsc::UnboundedReceiver<GcEvent>,
     backend: Arc<CastoreBackend>,
-    max_size: u64,
-    target_size: u64,
-    gc_interval: Duration,
+    config: GcConfig,
     gc_metrics: Option<GcMetrics>,
+    state: Arc<Mutex<GcState>>,
 ) {
-    let mut interval = tokio::time::interval(gc_interval);
+    let mut interval = tokio::time::interval(config.gc_interval);
     let mut pending: Vec<String> = Vec::new();
 
     loop {
@@ -178,10 +244,14 @@ async fn cas_gc_loop(
 
                 let be = Arc::clone(&backend);
                 let m = gc_metrics.clone();
+                let st = Arc::clone(&state);
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(e) = cas_maybe_run_gc(&be, max_size, target_size, m.as_ref()) {
+                    let result =
+                        cas_maybe_run_gc(&be, config.max_size, config.target_size, m.as_ref());
+                    if let Err(e) = &result {
                         tracing::error!("CAS GC failed: {e}");
                     }
+                    record_outcome(&st, result);
                 }).await;
             }
         }
@@ -194,14 +264,14 @@ fn cas_maybe_run_gc(
     max_size: u64,
     target_size: u64,
     gc_metrics: Option<&GcMetrics>,
-) -> color_eyre::Result<()> {
+) -> color_eyre::Result<CheckOutcome> {
     // Checkpoint the WAL periodically to bound its size and limit the blast
     // radius of corruption. PASSIVE won't block writers.
     backend.wal_checkpoint();
 
     let total = backend.total_chunk_bytes()?;
     if total <= max_size {
-        return Ok(());
+        return Ok(CheckOutcome::UnderLimit { size: total });
     }
 
     // Don't evict while the path_files backfill is still running —
@@ -212,8 +282,12 @@ fn cas_maybe_run_gc(
             "CAS GC deferred: path_files backfill in progress (store is {})",
             format_bytes(total),
         );
-        return Ok(());
+        return Ok(CheckOutcome::Blocked {
+            size: total,
+            reason: "deferred until the path_files backfill or recovery finishes".to_owned(),
+        });
     }
+    let started = Instant::now();
 
     tracing::info!(
         "CAS GC triggered: store is {} ({} over limit)",
@@ -224,7 +298,7 @@ fn cas_maybe_run_gc(
     let paths = backend.paths_by_access_asc()?;
     let to_free = total.saturating_sub(target_size);
     if to_free == 0 {
-        return Ok(());
+        return Ok(CheckOutcome::UnderLimit { size: total });
     }
 
     let mut freed: u64 = 0;
@@ -245,11 +319,12 @@ fn cas_maybe_run_gc(
         }
     }
 
+    let remaining = backend.total_chunk_bytes().ok();
     if let Some(m) = gc_metrics {
         m.runs_total.inc();
         m.paths_evicted_total.inc_by(evicted);
         m.bytes_freed_total.inc_by(freed);
-        if let Ok(remaining) = backend.total_chunk_bytes() {
+        if let Some(remaining) = remaining {
             m.cache_size_bytes.set(remaining as i64);
         }
         if let Ok(count) = backend.total_paths() {
@@ -262,7 +337,24 @@ fn cas_maybe_run_gc(
         format_bytes(freed),
     );
 
-    Ok(())
+    let blocked = (freed < to_free).then(|| {
+        format!(
+            "last run freed {} of the {} needed to reach the target",
+            format_bytes(freed),
+            format_bytes(to_free)
+        )
+    });
+    Ok(CheckOutcome::Ran {
+        run: GcRun {
+            finished_unix: now_unix(),
+            duration: started.elapsed(),
+            paths_evicted: evicted,
+            bytes_freed: freed,
+            size_before: total,
+            size_after: remaining.unwrap_or(total.saturating_sub(freed)),
+        },
+        blocked,
+    })
 }
 
 /// The main background loop: flushes access events and runs periodic GC.
@@ -270,12 +362,11 @@ async fn gc_loop(
     mut event_rx: mpsc::UnboundedReceiver<GcEvent>,
     db_path: PathBuf,
     cache_root: PathBuf,
-    max_size: u64,
-    target_size: u64,
-    gc_interval: Duration,
+    config: GcConfig,
     gc_metrics: Option<GcMetrics>,
+    state: Arc<Mutex<GcState>>,
 ) {
-    let mut interval = tokio::time::interval(gc_interval);
+    let mut interval = tokio::time::interval(config.gc_interval);
     let mut pending: Vec<String> = Vec::new();
 
     loop {
@@ -302,10 +393,19 @@ async fn gc_loop(
                 let db = db_path.clone();
                 let root = cache_root.clone();
                 let m = gc_metrics.clone();
+                let st = Arc::clone(&state);
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(e) = maybe_run_gc(&db, &root, max_size, target_size, m.as_ref()) {
+                    let result = maybe_run_gc(
+                        &db,
+                        &root,
+                        config.max_size,
+                        config.target_size,
+                        m.as_ref(),
+                    );
+                    if let Err(e) = &result {
                         tracing::error!("GC failed: {e}");
                     }
+                    record_outcome(&st, result);
                 }).await;
             }
         }
@@ -393,7 +493,7 @@ fn maybe_run_gc(
     max_size: u64,
     target_size: u64,
     gc_metrics: Option<&GcMetrics>,
-) -> color_eyre::Result<()> {
+) -> color_eyre::Result<CheckOutcome> {
     let conn = open_db(db_path)?;
 
     let total: i64 = conn.query_row(
@@ -404,7 +504,7 @@ fn maybe_run_gc(
 
     let total = total as u64;
     if total <= max_size {
-        return Ok(());
+        return Ok(CheckOutcome::UnderLimit { size: total });
     }
 
     tracing::info!(
@@ -427,11 +527,12 @@ fn run_gc(
     current_size: u64,
     target_size: u64,
     gc_metrics: Option<&GcMetrics>,
-) -> color_eyre::Result<()> {
+) -> color_eyre::Result<CheckOutcome> {
     let to_free = current_size.saturating_sub(target_size);
     if to_free == 0 {
-        return Ok(());
+        return Ok(CheckOutcome::UnderLimit { size: current_size });
     }
+    let started = Instant::now();
 
     // Load all paths ordered by last access (oldest first).
     struct PathEntry {
@@ -479,6 +580,7 @@ fn run_gc(
 
     let mut evict_set: HashSet<String> = HashSet::new();
     let mut freed: u64 = 0;
+    let mut all_pinned = false;
 
     // Iteratively find and evict "root" paths (those with no external referrers).
     loop {
@@ -519,12 +621,17 @@ fn run_gc(
 
         if !evicted_any {
             tracing::warn!("GC: all remaining paths are pinned by references");
+            all_pinned = true;
             break;
         }
     }
 
+    let pinned_reason = || "all remaining paths are pinned by references".to_owned();
     if evict_set.is_empty() {
-        return Ok(());
+        return Ok(CheckOutcome::Blocked {
+            size: current_size,
+            reason: pinned_reason(),
+        });
     }
 
     tracing::info!(
@@ -591,7 +698,17 @@ fn run_gc(
         format_bytes(remaining as u64)
     );
 
-    Ok(())
+    Ok(CheckOutcome::Ran {
+        run: GcRun {
+            finished_unix: now_unix(),
+            duration: started.elapsed(),
+            paths_evicted: evict_set.len() as u64,
+            bytes_freed: freed,
+            size_before: current_size,
+            size_after: remaining as u64,
+        },
+        blocked: all_pinned.then(pinned_reason),
+    })
 }
 
 // --- Initial scan ---

@@ -231,3 +231,106 @@ fn record_one(state: &AppState, db_path: &Path) {
         },
     }
 }
+
+/// GC evictions over a trailing window.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FreedWindow {
+    pub bytes: u64,
+    pub paths: u64,
+    /// How much of the window the history spans.
+    pub covered_secs: u64,
+}
+
+/// `(timestamp, gc_bytes_freed, gc_paths_evicted)` for every snapshot,
+/// oldest first.
+pub fn read_gc_counters(db_path: &Path) -> color_eyre::Result<Vec<(u64, u64, u64)>> {
+    let conn = open_db(db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT timestamp, gc_bytes_freed, gc_paths_evicted FROM snapshots ORDER BY timestamp ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)? as u64,
+            row.get::<_, i64>(1)? as u64,
+            row.get::<_, i64>(2)? as u64,
+        ))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Bytes and paths evicted in the `window_secs` before `now`.
+///
+/// `points` are `(timestamp, bytes counter, paths counter)` snapshots,
+/// oldest first, ending with the current counters at `now`. The counters
+/// restart from zero with the server, so a decrease is a restart and the new
+/// value is all freed since then (evictions between the last snapshot and the
+/// restart are lost). The baseline is the last snapshot at or before the
+/// window start, or the oldest one when the history is shorter.
+pub fn freed_in_window(points: &[(u64, u64, u64)], now: u64, window_secs: u64) -> FreedWindow {
+    let start = now.saturating_sub(window_secs);
+    let Some(first) = points.iter().rposition(|p| p.0 <= start).or_else(|| {
+        // History shorter than the window: start at the oldest snapshot.
+        (!points.is_empty()).then_some(0)
+    }) else {
+        return FreedWindow::default();
+    };
+
+    let delta = |prev: u64, cur: u64| if cur >= prev { cur - prev } else { cur };
+    let mut out = FreedWindow {
+        covered_secs: now.saturating_sub(points[first].0).min(window_secs),
+        ..FreedWindow::default()
+    };
+    for pair in points[first..].windows(2) {
+        out.bytes += delta(pair[0].1, pair[1].1);
+        out.paths += delta(pair[0].2, pair[1].2);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: u64 = 3600;
+
+    #[test]
+    fn empty_history() {
+        assert_eq!(freed_in_window(&[], 100, H), FreedWindow::default());
+    }
+
+    #[test]
+    fn sums_deltas_inside_window() {
+        let now = 30 * H;
+        let points = [
+            (0, 100, 1),
+            (5 * H, 150, 2), // baseline for a 24h window (start = 6h)
+            (10 * H, 250, 4),
+            (20 * H, 400, 7),
+            (now, 450, 8),
+        ];
+        let w = freed_in_window(&points, now, 24 * H);
+        assert_eq!(w.bytes, 300);
+        assert_eq!(w.paths, 6);
+        assert_eq!(w.covered_secs, 24 * H);
+    }
+
+    #[test]
+    fn short_history_reports_coverage() {
+        let now = 3 * H;
+        let points = [(H, 0, 0), (2 * H, 10, 1), (now, 30, 3)];
+        let w = freed_in_window(&points, now, 24 * H);
+        assert_eq!(w.bytes, 30);
+        assert_eq!(w.paths, 3);
+        assert_eq!(w.covered_secs, 2 * H);
+    }
+
+    #[test]
+    fn counter_reset_counts_new_value() {
+        let now = 4 * H;
+        // Restart between 2h and 3h: the counter drops to 20.
+        let points = [(0, 0, 0), (2 * H, 500, 5), (3 * H, 20, 1), (now, 70, 2)];
+        let w = freed_in_window(&points, now, 24 * H);
+        assert_eq!(w.bytes, 500 + 20 + 50);
+        assert_eq!(w.paths, 5 + 1 + 1);
+    }
+}

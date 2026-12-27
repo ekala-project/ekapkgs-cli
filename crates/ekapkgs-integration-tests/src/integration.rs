@@ -209,6 +209,17 @@ secret_key_file = "{}"
     /// Start a castore server with `server_config` added to its `[server]`
     /// section.
     fn start_castore_with_server_config(token_names: &[&str], server_config: &str) -> Self {
+        Self::start_castore_with_config(token_names, server_config, "")
+    }
+
+    /// Start a castore server with `server_config` added to its `[server]`
+    /// section and `extra_config` appended after `[storage]` (e.g. a
+    /// `[storage.gc]` table).
+    fn start_castore_with_config(
+        token_names: &[&str],
+        server_config: &str,
+        extra_config: &str,
+    ) -> Self {
         let cache_dir = TempDir::new().expect("create cache dir");
         let signing_key_dir = TempDir::new().expect("create key dir");
         let token_dir = TempDir::new().expect("create token dir");
@@ -247,6 +258,7 @@ secret_key_file = "{}"
             cache_dir.path().display(),
             key_path.display(),
         );
+        config.push_str(extra_config);
 
         if !write_tokens.is_empty() {
             config.push_str("\n[auth]\n");
@@ -2324,6 +2336,99 @@ async fn test_cache_status_castore() {
     assert!(response.total_file_chunk_refs > 0);
     // Shared content means logical size >= physical size.
     assert!(response.total_nar_size >= response.chunk_bytes);
+}
+
+#[tokio::test]
+async fn test_cache_status_gc_disabled() {
+    let server = TestServer::start_castore();
+    use ekapkgs_protocol::ekapkgs::v1::CacheStatusRequest;
+    use ekapkgs_protocol::ekapkgs::v1::cache_service_client::CacheServiceClient;
+
+    let mut grpc_client = CacheServiceClient::connect(server.base_url())
+        .await
+        .unwrap();
+    let response = grpc_client
+        .cache_status(tonic::Request::new(CacheStatusRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    let gc = response.gc.expect("gc status is always set");
+    assert!(!gc.enabled);
+    assert_eq!(gc.max_size, 0);
+}
+
+#[tokio::test]
+async fn test_cache_status_gc_castore() {
+    // A 1 KiB limit: any push puts the store over it. The first check runs
+    // at startup on an empty store; the next one, 3s later, finds the pushes
+    // finished, so eviction can't race them.
+    let server = TestServer::start_castore_with_config(
+        &["writer"],
+        "",
+        "\n[storage.gc]\nmax_size = \"1KiB\"\ntarget_size = \"0\"\ngc_interval_secs = 3\n",
+    );
+    let client = reqwest::Client::new();
+    let base = server.base_url();
+
+    // Distinct content so the second push adds chunks the first didn't.
+    let nar1 = build_test_nar(&[b'a'; 4096]);
+    let nar2 = build_test_nar(&[b'b'; 4096]);
+    push_nar_to_castore(
+        &client,
+        &base,
+        HASH_DUP1,
+        "gcpkg1",
+        "1.0",
+        &nar1,
+        "test_token_writer",
+    )
+    .await;
+    push_nar_to_castore(
+        &client,
+        &base,
+        HASH_DUP2,
+        "gcpkg2",
+        "1.0",
+        &nar2,
+        "test_token_writer",
+    )
+    .await;
+
+    use ekapkgs_protocol::ekapkgs::v1::CacheStatusRequest;
+    use ekapkgs_protocol::ekapkgs::v1::cache_service_client::CacheServiceClient;
+
+    let mut grpc_client = CacheServiceClient::connect(base.clone()).await.unwrap();
+    let mut response = None;
+    for _ in 0..150 {
+        let r = grpc_client
+            .cache_status(tonic::Request::new(CacheStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        if r.gc.as_ref().is_some_and(|g| g.last_run_unix > 0) {
+            response = Some(r);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let response = response.expect("GC did not run within 15 seconds");
+    let gc = response.gc.unwrap();
+
+    assert!(gc.enabled);
+    assert_eq!(gc.max_size, 1024);
+    assert_eq!(gc.target_size, 0);
+    assert_eq!(gc.interval_secs, 3);
+    assert!(!gc.size_measure.is_empty());
+    assert!(gc.last_check_unix > 0);
+    assert!(gc.last_run_paths_evicted > 0);
+    assert!(gc.last_run_bytes_freed > 0);
+    assert!(gc.last_run_size_before > gc.max_size);
+    assert!(gc.last_error.is_empty(), "{}", gc.last_error);
+    // The startup history snapshot is the baseline for the windows.
+    assert_eq!(gc.bytes_freed_24h, response.gc_bytes_freed);
+    assert_eq!(gc.bytes_freed_7d, response.gc_bytes_freed);
+    assert_eq!(gc.paths_evicted_7d, response.gc_paths_evicted);
+    assert!(gc.bytes_freed_7d_covered_secs <= 7 * 86_400);
 }
 
 #[tokio::test]
