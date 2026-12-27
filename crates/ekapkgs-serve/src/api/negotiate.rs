@@ -6,9 +6,9 @@ use ekapkgs_protocol::ekapkgs::v1::{
     AllocatorStats, B3Digest, CaDirectoryData, CaPathMapping, CacheHistoryRequest,
     CacheHistoryResponse, CacheHistorySnapshot, CacheStatusRequest, CacheStatusResponse,
     ChunkDownload, ChunkMeta, ChunkNegotiateRequest, ChunkNegotiateResponse, Compression,
-    DownloadBatch, DownloadPlan, FileChunkMapping, MemoryStats, NarChunk, NegotiateRequest,
-    NegotiateResponse, PathManifestEntry, PushNegotiateRequest, PushNegotiateResponse,
-    StreamNarsRequest,
+    DownloadBatch, DownloadPlan, FileChunkMapping, GcStatus, MemoryStats, NarChunk,
+    NegotiateRequest, NegotiateResponse, PathManifestEntry, PushNegotiateRequest,
+    PushNegotiateResponse, StreamNarsRequest,
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -616,6 +616,8 @@ impl CacheService for NegotiateService {
                 resp.disk_bytes = s.disk_bytes;
                 resp.inline_chunks = s.inline_chunks;
                 resp.compressed_chunks = s.compressed_chunks;
+                resp.pack_bytes = s.pack_bytes;
+                resp.pack_dead_bytes = s.pack_dead_bytes;
                 // Per-level fields (14-17) are deprecated; left at 0.
             }
         } else if storage
@@ -634,6 +636,7 @@ impl CacheService for NegotiateService {
         resp.gc_paths_evicted = metrics.gc_paths_evicted_total.get();
         resp.gc_bytes_freed = metrics.gc_bytes_freed_total.get();
 
+        resp.gc = Some(gc_status(&self.state, &resp).await);
         resp.memory = Some(memory_stats(&self.state));
 
         Ok(Response::new(resp))
@@ -680,6 +683,66 @@ impl CacheService for NegotiateService {
             snapshots: proto_snapshots,
         }))
     }
+}
+
+/// GC configuration, the state at its last check, and evictions over the
+/// last day and week.
+async fn gc_status(state: &AppState, resp: &CacheStatusResponse) -> GcStatus {
+    let Some(tracker) = &state.gc_tracker else {
+        return GcStatus::default();
+    };
+    let config = tracker.config();
+    let st = tracker.state();
+    let mut out = GcStatus {
+        enabled: true,
+        max_size: config.max_size,
+        target_size: config.target_size,
+        interval_secs: config.gc_interval.as_secs(),
+        size_measure: tracker.size_measure().to_owned(),
+        current_size: st.current_size.unwrap_or(0),
+        last_check_unix: st.last_check_unix.unwrap_or(0),
+        blocked_reason: st.blocked_reason.unwrap_or_default(),
+        last_error: st.last_error.unwrap_or_default(),
+        ..GcStatus::default()
+    };
+    if let Some(run) = st.last_run {
+        out.last_run_unix = run.finished_unix;
+        out.last_run_duration_ms = run.duration.as_millis() as u64;
+        out.last_run_paths_evicted = run.paths_evicted;
+        out.last_run_bytes_freed = run.bytes_freed;
+        out.last_run_size_before = run.size_before;
+        out.last_run_size_after = run.size_after;
+    }
+
+    if let Some(db_path) = state.history_db_path.clone() {
+        let current = (resp.gc_bytes_freed, resp.gc_paths_evicted);
+        let windows = tokio::task::spawn_blocking(move || {
+            let mut points = crate::history::read_gc_counters(&db_path)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            points.push((now, current.0, current.1));
+            Ok::<_, color_eyre::Report>((
+                crate::history::freed_in_window(&points, now, 24 * 3600),
+                crate::history::freed_in_window(&points, now, 7 * 24 * 3600),
+            ))
+        })
+        .await;
+        match windows {
+            Ok(Ok((day, week))) => {
+                out.bytes_freed_24h = day.bytes;
+                out.bytes_freed_24h_covered_secs = day.covered_secs;
+                out.bytes_freed_7d = week.bytes;
+                out.bytes_freed_7d_covered_secs = week.covered_secs;
+                out.paths_evicted_7d = week.paths;
+            },
+            Ok(Err(e)) => tracing::warn!("CacheStatus: reading GC history failed: {e}"),
+            Err(e) => tracing::warn!("CacheStatus: GC history task failed: {e}"),
+        }
+    }
+
+    out
 }
 
 /// Process memory totals plus the sizes of the server's large in-memory

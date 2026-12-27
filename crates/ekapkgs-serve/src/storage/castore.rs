@@ -293,6 +293,10 @@ pub struct CacheStats {
     pub disk_bytes: u64,
     pub inline_chunks: u64,
     pub compressed_chunks: u64,
+    /// Total size of the pack files on disk.
+    pub pack_bytes: u64,
+    /// Pack bytes no chunk row points at (left by GC or failed uploads).
+    pub pack_dead_bytes: u64,
 }
 
 pub struct CastoreBackend {
@@ -1062,12 +1066,18 @@ impl CastoreBackend {
     fn compute_stats(&self) -> color_eyre::Result<CacheStats> {
         let db = self.acquire_reader();
 
+        // Stat the packs before the read snapshot starts, so records
+        // appended after the stat aren't counted as dead. Records of an
+        // upload that hasn't committed yet still are.
+        let (pack_files, pack_bytes) = self.packs.disk_usage()?;
+
         // Single scan of the chunks table for all aggregate stats.
-        type I5 = (i64, i64, i64, i64, i64);
-        let (chunks, chunk_bytes, disk_bytes, inline_chunks, compressed_chunks): I5 = db
+        type I6 = (i64, i64, i64, i64, i64, i64);
+        let (chunks, chunk_bytes, disk_bytes, inline_chunks, compressed_chunks, pack_live): I6 = db
             .query_row(
                 "SELECT COUNT(*), COALESCE(SUM(size), 0), COALESCE(SUM(disk_size), 0), \
-                 COUNT(pack_id), COUNT(zstd_level) FROM chunks",
+                 COUNT(pack_id), COUNT(zstd_level), COALESCE(SUM(CASE WHEN pack_id IS NOT NULL \
+                 THEN disk_size END), 0) FROM chunks",
                 [],
                 |row| {
                     Ok((
@@ -1076,9 +1086,11 @@ impl CastoreBackend {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 },
             )?;
+        let pack_live = pack_live as u64 + pack_files * PackStore::file_overhead();
 
         let paths: i64 = db.query_row("SELECT COUNT(*) FROM cas_paths", [], |row| row.get(0))?;
         let nar_size: i64 = db.query_row(
@@ -1104,6 +1116,8 @@ impl CastoreBackend {
             disk_bytes: disk_bytes as u64,
             inline_chunks: inline_chunks as u64,
             compressed_chunks: compressed_chunks as u64,
+            pack_bytes,
+            pack_dead_bytes: pack_bytes.saturating_sub(pack_live),
         })
     }
 

@@ -67,7 +67,7 @@ ekapkgs cache pull --cache mycache nixpkgs#firefox # pre-fetch a closure
 ekapkgs cache warm .#nixosConfigurations.prod --from-flake-lock-diff HEAD~1..HEAD
 ekapkgs cache warm .#nixosConfigurations.prod --old old.lock --new flake.lock
 
-ekapkgs cache status                               # storage, dedup and GC stats
+ekapkgs cache status                               # storage, dedup, GC limits/rotation, memory
 ekapkgs cache history -o history.csv               # past status snapshots as CSV
 
 ekapkgs cache auth login mycache --token TOKEN     # save push credentials

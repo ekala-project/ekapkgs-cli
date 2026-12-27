@@ -156,6 +156,15 @@ The tokio runtime uses at most 16 worker threads (`MAX_WORKER_THREADS`; `TOKIO_W
 - `update_access()` for batch last-access updates
 - `paths_by_access_asc()` for LRU eviction ordering
 - Shared chunks (referenced by multiple paths) are preserved until all referencing paths are evicted
+- The castore GC compares `max_size` against `SUM(chunks.size)`, i.e. deduplicated chunk bytes *before* compression, not disk usage. The filesystem GC uses NAR + narinfo file sizes.
+
+### GC status (`CacheStatus.gc`, `ekapkgs cache status`)
+
+`GcTracker` (`gc.rs`) holds the parsed `GcConfig` and a `GcState` that both GC loops update after every check via `record_outcome`: size at the last check, the last run that evicted something (time, duration, paths, bytes, size before/after), why the last check stopped short of the target (`blocked_reason`: backfill/recovery deferral, all paths pinned, or not enough evictable paths) and the last error. `api/negotiate.rs::gc_status` turns it into `GcStatus`; it is `enabled = false` when no `[storage.gc]` is configured.
+
+Eviction over the last 24h and 7d comes from the hourly `cache_history.db` snapshots (`history::freed_in_window`), so it survives restarts. The GC counters restart at zero with the server; a decrease between snapshots is treated as a restart. `*_covered_secs` says how much of each window the history spans. The client derives a per-day rate and a full-turnover estimate (current size / daily eviction) from the 7d window.
+
+`CacheStatus` also reports `pack_bytes` and `pack_dead_bytes` (pack file sizes minus the bytes live chunk rows point at, from `compute_stats`, cached 5 minutes like the other stats). Dead bytes are what GC evicted from packs but can't reclaim until packs are compacted. Records of an upload that hasn't committed yet count as dead, so it's approximate.
 
 ### HTTP endpoints
 

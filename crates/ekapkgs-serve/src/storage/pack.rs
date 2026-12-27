@@ -128,6 +128,24 @@ impl PackStore {
         Ok(loc)
     }
 
+    /// Number of pack files on disk and their total size in bytes.
+    pub fn disk_usage(&self) -> std::io::Result<(u64, u64)> {
+        let (mut files, mut bytes) = (0, 0);
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if parse_pack_name(&entry.file_name().to_string_lossy()).is_some() {
+                files += 1;
+                bytes += entry.metadata()?.len();
+            }
+        }
+        Ok((files, bytes))
+    }
+
+    /// Bytes of a pack file that are not records (its header).
+    pub const fn file_overhead() -> u64 {
+        PACK_MAGIC.len() as u64
+    }
+
     /// Fsync the current pack if it has unsynced appends.
     pub fn sync(&self) -> std::io::Result<()> {
         let mut w = self.writer.lock().expect("pack writer lock");
