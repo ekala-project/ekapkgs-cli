@@ -109,7 +109,7 @@ fn prefetch_with_iets(iets: &Path, url: &str) -> color_eyre::Result<String> {
 }
 
 /// `nix-prefetch-url --unpack --print-path` prints a base-32 hash and the
-/// store path of the unpacked tree; `nix hash` converts the hash to SRI.
+/// store path of the unpacked tree; the hash is converted to SRI here.
 fn prefetch_with_nix(url: &str) -> color_eyre::Result<(String, PathBuf)> {
     let output = Command::new("nix-prefetch-url")
         .arg("--unpack")
@@ -126,7 +126,7 @@ fn prefetch_with_nix(url: &str) -> color_eyre::Result<(String, PathBuf)> {
 
     let stdout = String::from_utf8(output.stdout)?;
     let mut lines = stdout.lines().map(str::trim);
-    let hex_hash = lines
+    let nix32_hash = lines
         .next()
         .filter(|l| !l.is_empty())
         .ok_or_else(|| eyre!("nix-prefetch-url printed no hash"))?;
@@ -136,22 +136,32 @@ fn prefetch_with_nix(url: &str) -> color_eyre::Result<(String, PathBuf)> {
         .map(PathBuf::from)
         .ok_or_else(|| eyre!("nix-prefetch-url printed no store path"))?;
 
-    // Convert to SRI format
-    let sri_output = Command::new("nix")
-        .arg("hash")
-        .arg("to-sri")
-        .arg("--type")
-        .arg("sha256")
-        .arg(hex_hash)
-        .output()?;
+    Ok((nix32_sha256_to_sri(nix32_hash)?, path))
+}
 
-    if !sri_output.status.success() {
-        let stderr = String::from_utf8_lossy(&sri_output.stderr);
-        return Err(eyre!("nix hash to-sri failed: {stderr}"));
+/// Convert a nix base-32 sha256 hash to SRI (`sha256-<base64>`).
+fn nix32_sha256_to_sri(nix32: &str) -> color_eyre::Result<String> {
+    let digest = ekapkgs_nix::hash::nix32_decode(nix32, 32)
+        .ok_or_else(|| eyre!("nix-prefetch-url printed an invalid sha256 hash: {nix32}"))?;
+    Ok(format!("sha256-{}", data_encoding::BASE64.encode(&digest)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nix32_converts_to_sri() {
+        // `nix hash convert --hash-algo sha256 --to sri <nix32>`
+        assert_eq!(
+            nix32_sha256_to_sri("0g7llyj1a4clx503pr982kq2bqb4q8gy98nlwzdg7h497prvgyi9").unwrap(),
+            "sha256-Kfq38z2JwPPa59Si5B/CZOEl8BQo5TtA6ZQRFaSn9Dw="
+        );
+        // sha256 of the empty string.
+        assert_eq!(
+            nix32_sha256_to_sri("0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73").unwrap(),
+            "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+        );
+        assert!(nix32_sha256_to_sri("not-a-hash").is_err());
     }
-
-    Ok((
-        String::from_utf8(sri_output.stdout)?.trim().to_owned(),
-        path,
-    ))
 }

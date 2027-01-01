@@ -5,6 +5,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+use super::internal_error;
 use crate::AppState;
 
 /// GET /cas/chunk/{b3hex}
@@ -18,7 +19,14 @@ pub async fn get_chunk(State(state): State<Arc<AppState>>, Path(b3hex): Path<Str
         return (StatusCode::BAD_REQUEST, "invalid digest").into_response();
     };
 
-    match state.storage.get_chunk(&digest) {
+    // Reading a chunk queries SQLite and reads (and maybe decompresses) a
+    // file, so keep it off the async workers.
+    let st = Arc::clone(&state);
+    let fetched = tokio::task::spawn_blocking(move || st.storage.get_chunk(&digest))
+        .await
+        .unwrap_or_else(|e| Err(color_eyre::eyre::eyre!("spawn_blocking join: {e}")));
+
+    match fetched {
         Ok(Some(data)) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/octet-stream")],
@@ -26,10 +34,7 @@ pub async fn get_chunk(State(state): State<Arc<AppState>>, Path(b3hex): Path<Str
         )
             .into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, "chunk not found").into_response(),
-        Err(e) => {
-            tracing::error!("chunk fetch failed: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
-        },
+        Err(e) => internal_error("chunk fetch failed", e),
     }
 }
 
@@ -62,33 +67,41 @@ pub async fn put_chunk(
     // Store the chunk via the CastoreBackend. Storing takes the castore write
     // lock, so run it on the blocking pool rather than an async worker.
     let st = Arc::clone(&state);
-    let stored = tokio::task::spawn_blocking(move || {
-        st.storage
-            .as_any()
-            .downcast_ref::<crate::storage::castore::CastoreBackend>()
-            .map(|castore| castore.store_chunk_external(&body))
-    })
-    .await
-    .unwrap_or_else(|e| Some(Err(color_eyre::eyre::eyre!("spawn_blocking join: {e}"))));
+    let stored =
+        tokio::task::spawn_blocking(move || st.castore().map(|castore| castore.store_chunk(&body)))
+            .await
+            .unwrap_or_else(|e| Some(Err(color_eyre::eyre::eyre!("spawn_blocking join: {e}"))));
 
     match stored {
         Some(Ok(_)) => (StatusCode::OK, "ok").into_response(),
-        Some(Err(e)) => {
-            tracing::error!("chunk store failed: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
-        },
+        Some(Err(e)) => internal_error("chunk store failed", e),
         None => (StatusCode::NOT_FOUND, "CAS not available").into_response(),
     }
 }
 
-/// Decode a hex string to a 32-byte array.
+/// Decode a 64-character hex string (either case) to a 32-byte digest.
 fn hex_decode(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
-        return None;
+    data_encoding::HEXLOWER_PERMISSIVE
+        .decode(hex.as_bytes())
+        .ok()?
+        .try_into()
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_decode_accepts_only_32_byte_hex() {
+        let hex = "00".repeat(31) + "fF";
+        let mut expected = [0u8; 32];
+        expected[31] = 0xff;
+        assert_eq!(hex_decode(&hex), Some(expected));
+        assert_eq!(hex_decode(&"00".repeat(31)), None);
+        assert_eq!(hex_decode(&"zz".repeat(32)), None);
+        // Multibyte characters used to panic on a char-boundary slice.
+        assert_eq!(hex_decode(&("é".repeat(32))), None);
+        assert_eq!(hex_decode(&format!("{}é", "0".repeat(62))), None);
     }
-    let mut bytes = [0u8; 32];
-    for (i, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(bytes)
 }

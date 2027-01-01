@@ -10,6 +10,8 @@ thiserror.workspace = true
 tracing.workspace = true
 zbus = "6"
 futures.workspace = true
+# The runtime behind zbus::block_on, for its timer.
+zruntime.workspace = true
 nix = { version = "0.29", features = ["fs", "user"] }
 
 [dev-dependencies]

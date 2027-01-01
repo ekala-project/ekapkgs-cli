@@ -1,29 +1,33 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
+use super::{internal_error, not_found};
 use crate::AppState;
 use crate::api::compat::is_valid_store_hash;
 
 /// Serve a `/{hash}.ls` directory listing. Called from the narinfo handler
 /// when the path ends in `.ls`.
-pub async fn get_listing_inner(state: &AppState, hash: &str) -> Response {
+pub async fn get_listing_inner(state: &Arc<AppState>, hash: &str) -> Response {
     if !is_valid_store_hash(hash) {
         return not_found();
     }
 
-    // Resolve the hash to a store path.
-    let store_path = match state.storage.get_narinfo(hash) {
+    // Resolve the hash to a store path, off the async workers.
+    let st = Arc::clone(state);
+    let lookup_hash = hash.to_owned();
+    let lookup = tokio::task::spawn_blocking(move || st.storage.get_narinfo(&lookup_hash))
+        .await
+        .unwrap_or_else(|e| Err(color_eyre::eyre::eyre!("spawn_blocking join: {e}")));
+    let store_path = match lookup {
         Ok(Some(ni)) => ni.store_path,
         Ok(None) => return not_found(),
-        Err(e) => {
-            tracing::error!("listing lookup failed: {e}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
-        },
+        Err(e) => return internal_error("listing lookup failed", e),
     };
 
     let path = PathBuf::from(&store_path);
@@ -39,10 +43,7 @@ pub async fn get_listing_inner(state: &AppState, hash: &str) -> Response {
 
     let body = match serde_json::to_string(&listing) {
         Ok(s) => s,
-        Err(e) => {
-            tracing::error!("listing serialization failed: {e}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
-        },
+        Err(e) => return internal_error("listing serialization failed", e),
     };
 
     (
@@ -52,18 +53,6 @@ pub async fn get_listing_inner(state: &AppState, hash: &str) -> Response {
             (header::CACHE_CONTROL, "max-age=31536000"),
         ],
         body,
-    )
-        .into_response()
-}
-
-fn not_found() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-        ],
-        "not found",
     )
         .into_response()
 }

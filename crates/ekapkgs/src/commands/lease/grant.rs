@@ -143,19 +143,25 @@ pub fn execute(opts: GrantOptions) -> color_eyre::Result<()> {
     let session = SessionCommand::nix_daemon();
     preflight(&session)?;
 
+    // Read the local settings once, and only if some are needed.
+    let settings = if opts.systems.is_empty() || opts.features.is_empty() || opts.jobs.is_none() {
+        NixSettings::load()?
+    } else {
+        NixSettings::default()
+    };
     let systems = if opts.systems.is_empty() {
-        local_systems()?
+        local_systems(&settings)
     } else {
         opts.systems
     };
     let features = if opts.features.is_empty() {
-        local_features()?
+        local_features(&settings)
     } else {
         opts.features
     };
     let jobs = match opts.jobs {
         Some(jobs) => jobs.max(1),
-        None => local_max_jobs()?,
+        None => local_max_jobs(&settings),
     };
 
     let rt = tokio::runtime::Runtime::new()?;
@@ -345,35 +351,74 @@ fn preflight(session: &SessionCommand) -> color_eyre::Result<()> {
     Ok(())
 }
 
-fn nix_setting(name: &str) -> color_eyre::Result<String> {
-    let output = NixCommand::new(&["config", "show"]).arg(name).output()?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+/// The local Nix settings, from one `nix config show`.
+#[derive(Debug, Default)]
+struct NixSettings(std::collections::HashMap<String, String>);
+
+impl NixSettings {
+    fn load() -> color_eyre::Result<Self> {
+        let output = NixCommand::new(&["config", "show"]).output()?;
+        Ok(Self::parse(&String::from_utf8_lossy(&output.stdout)))
+    }
+
+    /// Parse `name = value` lines.
+    fn parse(text: &str) -> Self {
+        Self(
+            text.lines()
+                .filter_map(|line| line.split_once(" = "))
+                .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
+                .collect(),
+        )
+    }
+
+    /// A setting's value, or empty if it is unset.
+    fn get(&self, name: &str) -> &str {
+        self.0.get(name).map_or("", String::as_str)
+    }
 }
 
 /// This machine's system and its extra platforms.
-fn local_systems() -> color_eyre::Result<Vec<String>> {
-    let mut systems = vec![nix_setting("system")?];
-    for platform in nix_setting("extra-platforms")?.split_whitespace() {
+fn local_systems(settings: &NixSettings) -> Vec<String> {
+    let mut systems = vec![settings.get("system").to_owned()];
+    for platform in settings.get("extra-platforms").split_whitespace() {
         if !systems.iter().any(|s| s == platform) {
             systems.push(platform.to_owned());
         }
     }
-    Ok(systems)
+    systems
 }
 
-fn local_features() -> color_eyre::Result<Vec<String>> {
-    Ok(nix_setting("system-features")?
+fn local_features(settings: &NixSettings) -> Vec<String> {
+    settings
+        .get("system-features")
         .split_whitespace()
         .map(str::to_owned)
-        .collect())
+        .collect()
 }
 
-fn local_max_jobs() -> color_eyre::Result<u32> {
-    let value = nix_setting("max-jobs")?;
-    let jobs = match value.parse::<u32>() {
+fn local_max_jobs(settings: &NixSettings) -> u32 {
+    let jobs = match settings.get("max-jobs").parse::<u32>() {
         Ok(jobs) => jobs,
         // `auto` means one per CPU.
         Err(_) => std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
     };
-    Ok(jobs.max(1))
+    jobs.max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_are_read_from_config_show() {
+        let settings = NixSettings::parse(
+            "extra-platforms = i686-linux x86_64-linux\nmax-jobs = 8\nsubstitute = true\nsystem = \
+             x86_64-linux\nsystem-features = big-parallel kvm\ntrusted-users = \n",
+        );
+        assert_eq!(local_systems(&settings), ["x86_64-linux", "i686-linux"]);
+        assert_eq!(local_features(&settings), ["big-parallel", "kvm"]);
+        assert_eq!(local_max_jobs(&settings), 8);
+        assert_eq!(settings.get("trusted-users"), "");
+        assert_eq!(settings.get("missing"), "");
+    }
 }

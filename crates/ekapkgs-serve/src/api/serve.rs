@@ -5,6 +5,7 @@ use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+use super::{html_escape, internal_error, not_found};
 use crate::AppState;
 use crate::api::compat::is_valid_store_hash;
 
@@ -23,14 +24,16 @@ pub async fn get_serve(
         return not_found();
     }
 
-    // Resolve hash to store path.
-    let store_path = match state.storage.get_narinfo(&hash) {
+    // Resolve hash to store path, off the async workers.
+    let st = Arc::clone(&state);
+    let lookup_hash = hash.clone();
+    let lookup = tokio::task::spawn_blocking(move || st.storage.get_narinfo(&lookup_hash))
+        .await
+        .unwrap_or_else(|e| Err(color_eyre::eyre::eyre!("spawn_blocking join: {e}")));
+    let store_path = match lookup {
         Ok(Some(ni)) => ni.store_path,
         Ok(None) => return not_found(),
-        Err(e) => {
-            tracing::error!("serve lookup failed: {e}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
-        },
+        Err(e) => return internal_error("serve lookup failed", e),
     };
 
     let base = PathBuf::from(&store_path);
@@ -127,11 +130,16 @@ async fn serve_directory_listing(dir: &std::path::Path, hash: &str, tail: &str) 
         format!("{tail}/")
     };
 
-    let mut html = String::from(
-        "<!DOCTYPE html>\n<html><head><meta \
-         charset=\"utf-8\"><title>Index</title></head>\n<body>\n<h1>Index</h1>\n<table>\\
-         n<tr><th>Name</th><th>Size</th></tr>\n",
-    );
+    let mut html = [
+        "<!DOCTYPE html>",
+        "<html><head><meta charset=\"utf-8\"><title>Index</title></head>",
+        "<body>",
+        "<h1>Index</h1>",
+        "<table>",
+        "<tr><th>Name</th><th>Size</th></tr>",
+        "",
+    ]
+    .join("\n");
 
     // Parent link.
     if !tail.is_empty() {
@@ -150,7 +158,7 @@ async fn serve_directory_listing(dir: &std::path::Path, hash: &str, tail: &str) 
         let size_str = if *is_dir {
             String::new()
         } else {
-            format_size(*size)
+            ekapkgs_ui::format::format_bytes(*size)
         };
         html.push_str(&format!(
             "<tr><td><a href=\"{href}\">{display_name}</a></td><td>{size_str}</td></tr>\n"
@@ -165,34 +173,6 @@ async fn serve_directory_listing(dir: &std::path::Path, hash: &str, tail: &str) 
         html,
     )
         .into_response()
-}
-
-fn not_found() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-        ],
-        "not found",
-    )
-        .into_response()
-}
-
-/// HTML-escape a string.
-fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 /// Percent-encode a path component for URLs.
@@ -210,23 +190,6 @@ fn percent_encode(s: &str) -> String {
         }
     }
     out
-}
-
-/// Format a file size in human-readable form.
-fn format_size(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * 1024;
-    const GIB: u64 = 1024 * 1024 * 1024;
-
-    if bytes >= GIB {
-        format!("{:.1} GiB", bytes as f64 / GIB as f64)
-    } else if bytes >= MIB {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.1} KiB", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 /// Map file extensions to MIME types.

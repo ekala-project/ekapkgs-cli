@@ -21,19 +21,13 @@ pub fn execute(installable: &str, extra: &[String]) -> color_eyre::Result<()> {
 
     // If cache configured, negotiate to show detailed breakdown.
     if let Some(cache) = config.primary_cache() {
-        let want_hashes: Vec<String> = want
-            .iter()
-            .filter_map(|p| store::store_path_hash(p).map(String::from))
-            .collect();
-        let have_hashes: Vec<String> = have
-            .iter()
-            .filter_map(|p| store::store_path_hash(p).map(String::from))
-            .collect();
+        let want_hashes = store::store_path_hashes(&want);
+        let have_hashes = store::store_path_hashes(&have);
 
-        let server_url = cache.url.clone();
         let rt = tokio::runtime::Runtime::new()?;
         let result = rt.block_on(async {
-            crate::negotiate::negotiate(&server_url, want_hashes, have_hashes).await
+            let mut client = crate::negotiate::connect(&cache.url).await?;
+            crate::negotiate::negotiate(&mut client, want_hashes, have_hashes, false).await
         });
 
         match result {
@@ -69,13 +63,11 @@ pub fn execute(installable: &str, extra: &[String]) -> color_eyre::Result<()> {
 
     // Also run nix build --dry-run for nix's native output.
     println!();
-    let mut cmd = NixCommand::new(&["build"])
+    let _ = NixCommand::new(&["build"])
         .arg(installable)
-        .arg("--dry-run");
-    for arg in extra {
-        cmd = cmd.arg(arg);
-    }
-    let _ = cmd.stream();
+        .arg("--dry-run")
+        .args(extra)
+        .stream();
 
     Ok(())
 }

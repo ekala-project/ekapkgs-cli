@@ -27,14 +27,18 @@ use crate::config::ClientConfig;
 /// How long to cache negotiate results before re-querying.
 const CACHE_TTL: Duration = Duration::from_secs(300);
 
+/// A cached negotiate answer for one hash: the entry, or `None` if the
+/// upstream doesn't have the path.
+type CachedNarinfo = (Option<PathManifestEntry>, Instant);
+
 /// Shared state for the proxy server.
 struct ProxyState {
-    /// Upstream ekapkgs server URL.
-    upstream: String,
+    /// gRPC client for the upstream ekapkgs server, sharing one connection.
+    upstream: crate::negotiate::Client,
     /// HTTP client for proxying NAR downloads.
     http_client: reqwest::Client,
-    /// Cache of negotiate results: hash → (entry, fetched_at).
-    narinfo_cache: Mutex<HashMap<String, (PathManifestEntry, Instant)>>,
+    /// Cache of negotiate results, hits and misses: hash → (entry, fetched_at).
+    narinfo_cache: Mutex<HashMap<String, CachedNarinfo>>,
     /// The upstream server's base HTTP URL (for NAR proxying).
     upstream_http: String,
 }
@@ -47,7 +51,7 @@ impl ProxyState {
             let cache = self.narinfo_cache.lock().await;
             if let Some((entry, fetched_at)) = cache.get(hash) {
                 if fetched_at.elapsed() < CACHE_TTL {
-                    return Some(entry.clone());
+                    return entry.clone();
                 }
             }
         }
@@ -57,39 +61,42 @@ impl ProxyState {
 
         // Check cache again after negotiation.
         let cache = self.narinfo_cache.lock().await;
-        cache.get(hash).map(|(entry, _)| entry.clone())
+        cache.get(hash).and_then(|(entry, _)| entry.clone())
     }
 
     /// Negotiate with the upstream server for a single hash.
     /// Caches all results from the response.
     async fn negotiate_for_hash(&self, hash: &str) {
-        let response =
-            match crate::negotiate::negotiate(&self.upstream, vec![hash.to_owned()], Vec::new())
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!("Negotiate failed for {hash}: {e}");
-                    return;
-                },
-            };
+        let mut client = self.upstream.clone();
+        let response = match crate::negotiate::negotiate(
+            &mut client,
+            vec![hash.to_owned()],
+            Vec::new(),
+            false,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("Negotiate failed for {hash}: {e}");
+                return;
+            },
+        };
 
         self.cache_response(&response).await;
     }
 
-    /// Cache all entries from a negotiate response.
+    /// Cache all entries, and all misses, from a negotiate response.
     async fn cache_response(&self, response: &NegotiateResponse) {
         let now = Instant::now();
         let mut cache = self.narinfo_cache.lock().await;
         for entry in &response.available {
-            if let Some(hash) = entry
-                .store_path
-                .rsplit('/')
-                .next()
-                .and_then(|b| b.split('-').next())
-            {
-                cache.insert(hash.to_owned(), (entry.clone(), now));
+            if let Some(hash) = ekapkgs_nix::store::store_path_hash(&entry.store_path) {
+                cache.insert(hash.to_owned(), (Some(entry.clone()), now));
             }
+        }
+        for hash in &response.unavailable {
+            cache.insert(hash.clone(), (None, now));
         }
     }
 }
@@ -117,7 +124,7 @@ pub fn execute(port: u16, upstream: Option<String>) -> color_eyre::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let state = Arc::new(ProxyState {
-            upstream: upstream_url,
+            upstream: crate::negotiate::connect_lazy(&upstream_url)?,
             http_client: reqwest::Client::new(),
             narinfo_cache: Mutex::new(HashMap::new()),
             upstream_http,
@@ -206,16 +213,11 @@ async fn get_nar(State(state): State<Arc<ProxyState>>, Path(file): Path<String>)
         .unwrap_or("application/x-nix-nar")
         .to_owned();
 
-    match resp.bytes().await {
-        Ok(data) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, content_type)],
-            data.to_vec(),
-        )
-            .into_response(),
-        Err(e) => {
-            tracing::error!("NAR proxy read failed: {e}");
-            (StatusCode::BAD_GATEWAY, "upstream error").into_response()
-        },
-    }
+    // Stream the NAR through rather than buffering it.
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, content_type)],
+        axum::body::Body::from_stream(resp.bytes_stream()),
+    )
+        .into_response()
 }

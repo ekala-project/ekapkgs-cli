@@ -11,9 +11,12 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
+use futures::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
 use tower::{Layer, Service};
 
 use crate::config::CompressionConfig;
+use crate::storage::ChannelWriter;
 
 /// Minimum response body size to bother compressing.
 const MIN_COMPRESS_SIZE: u64 = 256;
@@ -134,11 +137,15 @@ where
                 config.window_log.min(cap)
             };
 
-            // Determine if we need an LDM permit.
+            // Large (or unknown-size) NAR bodies need an LDM permit, held
+            // by the encoder task for as long as the encoder lives. Without
+            // a free permit the body is compressed without LDM.
+            let mut ldm_permit = None;
             let actual_use_ldm = if use_ldm {
                 let needs_permit = content_length.is_none_or(|len| len >= LARGE_BODY_THRESHOLD);
                 if needs_permit {
-                    ldm_semaphore.clone().try_acquire_owned().is_ok()
+                    ldm_permit = ldm_semaphore.clone().try_acquire_owned().ok();
+                    ldm_permit.is_some()
                 } else {
                     true
                 }
@@ -156,7 +163,8 @@ where
             let (comp_tx, comp_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
 
             tokio::task::spawn_blocking(move || {
-                let writer = BufferedSender::new(comp_tx);
+                let _ldm_permit = ldm_permit;
+                let writer = ChannelWriter::new(SENDER_BUF_SIZE, comp_tx);
                 let Ok(mut encoder) = zstd::Encoder::new(writer, level) else {
                     return;
                 };
@@ -190,13 +198,12 @@ where
                         _ => break,
                     }
                 }
-                let _ = encoder.finish();
+                if let Ok(mut writer) = encoder.finish() {
+                    let _ = writer.flush_final();
+                }
             });
 
-            let stream = futures::stream::unfold(comp_rx, |mut rx| async move {
-                let chunk = rx.recv().await?;
-                Some((Ok::<_, std::io::Error>(chunk), rx))
-            });
+            let stream = ReceiverStream::new(comp_rx).map(Ok::<_, std::io::Error>);
 
             let mut headers = parts.headers;
             headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
@@ -213,85 +220,16 @@ where
     }
 }
 
-/// Buffered write size for compressed output (64 KiB).
+/// Chunk size for compressed output sent to the response body (64 KiB), so
+/// the encoder's many small writes don't each become a channel send.
 const SENDER_BUF_SIZE: usize = 65_536;
-
-/// `std::io::Write` adapter that buffers compressed output into 64 KiB chunks
-/// before sending through a tokio mpsc channel. This avoids a separate
-/// allocation and channel send for every small `write()` call from the zstd
-/// encoder.
-struct BufferedSender {
-    buf: Vec<u8>,
-    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-}
-
-impl BufferedSender {
-    fn new(tx: tokio::sync::mpsc::Sender<Vec<u8>>) -> Self {
-        Self {
-            buf: Vec::with_capacity(SENDER_BUF_SIZE),
-            tx,
-        }
-    }
-}
-
-impl std::io::Write for BufferedSender {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let mut written = 0;
-        while written < data.len() {
-            let space = SENDER_BUF_SIZE - self.buf.len();
-            let n = space.min(data.len() - written);
-            self.buf.extend_from_slice(&data[written..written + n]);
-            written += n;
-
-            if self.buf.len() >= SENDER_BUF_SIZE {
-                let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(SENDER_BUF_SIZE));
-                self.tx.blocking_send(chunk).map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver dropped")
-                })?;
-            }
-        }
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        if !self.buf.is_empty() {
-            let chunk = std::mem::take(&mut self.buf);
-            self.tx.blocking_send(chunk).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver dropped")
-            })?;
-        }
-        Ok(())
-    }
-}
 
 /// Check if the client's Accept-Encoding includes zstd with q > 0.
 fn should_accept_zstd(headers: &HeaderMap) -> bool {
-    let Some(accept) = headers.get(header::ACCEPT_ENCODING) else {
-        return false;
-    };
-    let Ok(value) = accept.to_str() else {
-        return false;
-    };
-
-    for part in value.split(',') {
-        let part = part.trim();
-        let (encoding, params) = part.split_once(';').unwrap_or((part, ""));
-        if encoding.trim().eq_ignore_ascii_case("zstd") {
-            // Check for explicit q=0 opt-out.
-            let params = params.trim();
-            if let Some(q_str) = params
-                .strip_prefix("q=")
-                .or_else(|| params.strip_prefix("Q="))
-            {
-                let q = q_str.trim();
-                if q == "0" || q == "0.0" || q == "0.00" || q == "0.000" {
-                    return false;
-                }
-            }
-            return true;
-        }
-    }
-    false
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| crate::api::accepts_encoding(v, "zstd"))
 }
 
 /// Decide whether to compress a response.

@@ -11,9 +11,9 @@ mod env;
 mod flake;
 mod fuse;
 mod home;
-mod home_units;
 mod lease;
 mod log;
+mod packages;
 mod registry;
 mod run;
 mod sbom;
@@ -77,4 +77,22 @@ pub fn run(command: Command) -> color_eyre::Result<()> {
         } => try_pkg::execute(&packages, &flake, &command),
         Command::Completions { .. } => unreachable!("handled in main"),
     }
+}
+
+/// Update the flake inputs of the flake in the current directory, then
+/// invalidate the store path index, which a new nixpkgs pin makes stale.
+/// The first half of `system update` and `home update`.
+fn update_flake_inputs() -> color_eyre::Result<()> {
+    // Update flake inputs.
+    tracing::info!("Updating flake inputs...");
+    ekapkgs_nix::NixCommand::new(&["flake", "update"]).stream()?;
+
+    // Invalidate the store path index — new nixpkgs pin means different
+    // store paths.
+    if let Ok(mut index) = crate::store_path_index::StorePathIndex::load() {
+        index.invalidate();
+        let _ = index.save();
+        tracing::info!("Store path index invalidated");
+    }
+    Ok(())
 }

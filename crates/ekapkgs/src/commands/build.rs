@@ -1,5 +1,5 @@
 use ekapkgs_nix::installable::Installable;
-use ekapkgs_nix::{NixCommand, NixError, store};
+use ekapkgs_nix::{NixCommand, NixError};
 
 use crate::config::ClientConfig;
 
@@ -13,112 +13,18 @@ pub fn execute(installable: &str, extra: &[String]) -> color_eyre::Result<()> {
     let inst = Installable::new(installable);
 
     // If we have a configured cache, try negotiated substitution.
-    if let Some(cache) = config.primary_cache() {
-        // Verify the cache server is reachable before doing expensive work.
-        let rt = tokio::runtime::Runtime::new()?;
-        let server_url = cache.url.clone();
-
-        let server_ok = rt.block_on(async {
-            let spinner = ekapkgs_ui::progress::spinner("Connecting to cache...");
-            let result = crate::negotiate::check_server(&server_url).await;
-            spinner.finish_and_clear();
-            result
-        });
-
-        if let Err(e) = server_ok {
-            tracing::warn!("Cache unreachable, falling back to nix: {e}");
-        } else {
-            tracing::info!("Building {installable}");
-
-            let spinner = ekapkgs_ui::progress::spinner("Evaluating closure...");
-
-            // Get the paths nix needs to build the outputs.
-            let closure_paths = crate::build_closure::build_closure_paths(
-                &server_url,
-                &inst,
-                crate::build_closure::Goal::Outputs,
-            )?;
-
-            spinner.set_message("Checking local store...");
-
-            // Partition into what we have and what we need.
-            let (have, want) = store::partition_local(&closure_paths)?;
-
-            spinner.finish_and_clear();
-
-            if want.is_empty() {
-                tracing::info!("All {} paths already in local store", have.len());
-            } else {
-                tracing::info!(
-                    "Closure: {} paths ({} in local store, {} to fetch)",
-                    closure_paths.len(),
-                    have.len(),
-                    want.len()
-                );
-
-                // Convert store paths to hashes for the negotiate request.
-                let want_hashes: Vec<String> = want
-                    .iter()
-                    .filter_map(|p| store::store_path_hash(p).map(String::from))
-                    .collect();
-                let have_hashes: Vec<String> = have
-                    .iter()
-                    .filter_map(|p| store::store_path_hash(p).map(String::from))
-                    .collect();
-
-                // Run the async negotiation + download.
-                let result = rt.block_on(async {
-                    let spinner = ekapkgs_ui::progress::spinner("Negotiating with cache...");
-
-                    let response =
-                        crate::negotiate::negotiate(&server_url, want_hashes, have_hashes).await?;
-
-                    spinner.finish_and_clear();
-
-                    let avail = response.available.len();
-                    let unavail = response.unavailable.len();
-                    let dl_size = response.total_download_size;
-                    let nar_size = response.total_nar_size;
-
-                    if avail > 0 {
-                        tracing::info!(
-                            "{avail} paths to download ({} download, {} unpacked)",
-                            ekapkgs_ui::format::format_bytes(dl_size),
-                            ekapkgs_ui::format::format_bytes(nar_size),
-                        );
-
-                        crate::download::download_and_import(
-                            &server_url,
-                            &response,
-                            config.defaults.max_parallel_downloads,
-                        )
-                        .await?;
-
-                        tracing::info!("Imported {avail} paths from cache");
-                    }
-
-                    if unavail > 0 {
-                        tracing::info!("{unavail} paths not on cache, falling back to nix");
-                    }
-
-                    Ok::<(), color_eyre::Report>(())
-                });
-
-                if let Err(e) = result {
-                    tracing::warn!("Cache negotiation/download failed, falling back to nix: {e}");
-                }
-            }
-        }
+    if config.primary_cache().is_some() {
+        prefetch_outputs(&config, &inst, &format!("Building {installable}"))?;
     } else {
         tracing::info!("Building {installable} (no ekapkgs cache configured)");
     }
 
     // Final build — nix handles any remaining substitution.
-    let mut cmd = NixCommand::new(&["build"]).arg(installable);
-    for arg in extra {
-        cmd = cmd.arg(arg);
-    }
-    match cmd.stream_with_monitor() {
+    match NixCommand::new(&["build"])
+        .arg(installable)
+        .args(extra)
+        .stream_with_monitor()
+    {
         Ok(_) => {
             tracing::info!("Build complete");
             Ok(())
@@ -127,9 +33,60 @@ pub fn execute(installable: &str, extra: &[String]) -> color_eyre::Result<()> {
             // Nix's stderr was already printed by stream_with_monitor.
             Err(color_eyre::eyre::eyre!(
                 "nix build failed (exit {})",
-                status.code().unwrap_or(1)
+                crate::process::exit_code(status)
             ))
         },
         Err(e) => Err(e.into()),
     }
+}
+
+/// Download what the primary cache has of the paths needed to build
+/// `inst`'s outputs, for `ekapkgs build` and `ekapkgs run`.
+///
+/// An unreachable cache or a failed download is only a warning: nix then
+/// builds or substitutes the paths itself. Evaluation errors propagate.
+/// `start_msg` is logged once the cache is known to be reachable.
+pub(crate) fn prefetch_outputs(
+    config: &ClientConfig,
+    inst: &Installable,
+    start_msg: &str,
+) -> color_eyre::Result<()> {
+    let Some(cache) = config.primary_cache() else {
+        return Ok(());
+    };
+    let server_url = cache.url.as_str();
+    let rt = tokio::runtime::Runtime::new()?;
+
+    // Verify the cache server is reachable before doing expensive work.
+    let server_ok = rt.block_on(async {
+        let spinner = ekapkgs_ui::progress::spinner("Connecting to cache...");
+        let result = crate::negotiate::check_server(server_url).await;
+        spinner.finish_and_clear();
+        result
+    });
+    if let Err(e) = server_ok {
+        tracing::warn!("Cache unreachable, falling back to nix: {e}");
+        return Ok(());
+    }
+    tracing::info!("{start_msg}");
+
+    // Get the paths nix needs to build the outputs.
+    let spinner = ekapkgs_ui::progress::spinner("Evaluating closure...");
+    let closure_paths = crate::build_closure::build_closure_paths(
+        server_url,
+        inst,
+        crate::build_closure::Goal::Outputs,
+    );
+    spinner.finish_and_clear();
+    let closure_paths = closure_paths?;
+
+    match rt.block_on(crate::prefetch::prefetch_paths(
+        server_url,
+        config.defaults.max_parallel_downloads,
+        &closure_paths,
+    )) {
+        Ok(stats) => crate::prefetch::report_fallback(stats),
+        Err(e) => tracing::warn!("Cache negotiation/download failed, falling back to nix: {e}"),
+    }
+    Ok(())
 }

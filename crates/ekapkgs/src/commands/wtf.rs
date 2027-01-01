@@ -65,10 +65,7 @@ pub fn execute(command_name: &str, args: &[String], flake: &str) -> color_eyre::
 
     let mut cmd = NixCommand::new(&["run"]).arg(&installable);
     if !args.is_empty() {
-        cmd = cmd.arg("--");
-        for arg in args {
-            cmd = cmd.arg(arg);
-        }
+        cmd = cmd.arg("--").args(args);
     }
 
     let err = cmd.exec().unwrap_err();

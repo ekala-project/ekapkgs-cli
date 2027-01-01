@@ -9,25 +9,21 @@
 //!     castore.db                         — SQLite metadata
 //!     chunks/{hex[0..4]}/{hex}.chunk     — blob chunks
 
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use data_encoding::HEXLOWER;
 use ekapkgs_nix::nar::ChunkReader;
-#[cfg(test)]
-use ekapkgs_nix::nar::{NarDirectoryEntry, NarNode};
-use ekapkgs_protocol::ekapkgs::v1::{CaDirectory, CaNode, ChunkNegotiateResponse};
+use ekapkgs_protocol::ekapkgs::v1::ca_node::Node;
+use ekapkgs_protocol::ekapkgs::v1::{B3Digest, CaDirectory, CaNode, ChunkNegotiateResponse};
 use prost::Message;
 use rusqlite::{Connection, params};
 
 /// Return the default path for the client chunk store.
 fn default_store_path() -> PathBuf {
-    let cache_dir = directories::ProjectDirs::from("", "", "ekapkgs")
-        .map(|d| d.cache_dir().to_path_buf())
-        .unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            PathBuf::from(home).join(".cache/ekapkgs")
-        });
-    cache_dir.join("castore")
+    crate::dirs::cache_dir().join("castore")
 }
 
 pub struct ChunkStore {
@@ -55,120 +51,124 @@ impl ChunkStore {
         Self::open_at(default_store_path())
     }
 
+    fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Return all known chunk digests for the `have_chunks` negotiation field.
     pub fn all_chunk_digests(&self) -> color_eyre::Result<Vec<[u8; 32]>> {
-        let db = self.db.lock().expect("db lock");
-        let mut stmt = db.prepare("SELECT digest FROM chunks")?;
+        let db = self.db();
+        let mut stmt = db.prepare_cached("SELECT digest FROM chunks")?;
         let digests = stmt
-            .query_map([], |row| {
-                let v: Vec<u8> = row.get(0)?;
-                Ok(v)
-            })?
-            .filter_map(|r| {
-                let v = r.ok()?;
-                <[u8; 32]>::try_from(v.as_slice()).ok()
-            })
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .filter_map(|r| <[u8; 32]>::try_from(r.ok()?.as_slice()).ok())
             .collect();
         Ok(digests)
     }
 
     /// Store a chunk on disk and record it in the database.
+    #[cfg(test)]
     pub fn store_chunk(&self, digest: &[u8; 32], data: &[u8]) -> color_eyre::Result<()> {
-        let hex = hex_encode(digest);
-        let path = self.chunk_path(&hex);
+        self.write_chunk_file(digest, data)?;
+        self.record_chunks(&[(*digest, data.len() as u64)])
+    }
 
-        if !path.exists() {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, data)?;
-
-            let db = self.db.lock().expect("db lock");
-            db.execute(
-                "INSERT OR IGNORE INTO chunks (digest, size) VALUES (?1, ?2)",
-                params![digest.as_slice(), data.len() as i64],
-            )?;
+    /// Write a chunk's file, atomically: it is written to a temporary file
+    /// in the same directory and renamed into place, so an interrupted
+    /// write never leaves a torn chunk behind.
+    ///
+    /// Call [`record_chunks`](Self::record_chunks) afterwards so the chunk
+    /// is offered in negotiation.
+    pub fn write_chunk_file(&self, digest: &[u8; 32], data: &[u8]) -> color_eyre::Result<()> {
+        let path = self.chunk_path(digest);
+        if path.exists() {
+            return Ok(());
         }
+        let parent = path
+            .parent()
+            .ok_or_else(|| color_eyre::eyre::eyre!("chunk path has no parent"))?;
+        std::fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(data)?;
+        tmp.persist(&path).map_err(|e| e.error)?;
+        Ok(())
+    }
 
+    /// Record chunks whose files have been written, in one transaction.
+    pub fn record_chunks(&self, chunks: &[([u8; 32], u64)]) -> color_eyre::Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare_cached("INSERT OR IGNORE INTO chunks (digest, size) VALUES (?1, ?2)")?;
+            for (digest, size) in chunks {
+                stmt.execute(params![digest.as_slice(), *size as i64])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
     /// Read a chunk by its blake3 digest.
     pub fn get_chunk(&self, digest: &[u8; 32]) -> color_eyre::Result<Option<Vec<u8>>> {
-        let hex = hex_encode(digest);
-        let path = self.chunk_path(&hex);
-        if !path.exists() {
-            return Ok(None);
+        match std::fs::read(self.chunk_path(digest)) {
+            Ok(data) => Ok(Some(data)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
         }
-        Ok(Some(std::fs::read(path)?))
     }
 
     /// Store a serialized CaDirectory in the database.
+    #[cfg(test)]
     pub fn store_directory(&self, digest: &[u8; 32], data: &[u8]) -> color_eyre::Result<()> {
-        let db = self.db.lock().expect("db lock");
-        db.execute(
-            "INSERT OR IGNORE INTO directories (digest, data) VALUES (?1, ?2)",
-            params![digest.as_slice(), data],
-        )?;
-        Ok(())
+        let db = self.db();
+        insert_directory(&db, digest, data)
     }
 
     /// Load and decode a CaDirectory from the database.
     pub fn load_directory(&self, digest: &[u8; 32]) -> color_eyre::Result<CaDirectory> {
-        let db = self.db.lock().expect("db lock");
-        let data: Vec<u8> = db.query_row(
-            "SELECT data FROM directories WHERE digest = ?1",
-            params![digest.as_slice()],
-            |row| row.get(0),
-        )?;
+        let db = self.db();
+        let data: Vec<u8> = db
+            .prepare_cached("SELECT data FROM directories WHERE digest = ?1")?
+            .query_row(params![digest.as_slice()], |row| row.get(0))?;
         Ok(CaDirectory::decode(data.as_slice())?)
     }
 
     /// Store file-to-chunk mappings in the database.
+    #[cfg(test)]
     pub fn store_file_chunks(
         &self,
         file_digest: &[u8; 32],
         chunks: &[([u8; 32], u64)],
     ) -> color_eyre::Result<()> {
-        let db = self.db.lock().expect("db lock");
-        for (i, (chunk_digest, chunk_size)) in chunks.iter().enumerate() {
-            db.execute(
-                "INSERT OR IGNORE INTO file_chunks (file_digest, chunk_index, chunk_digest, \
-                 chunk_size) VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    file_digest.as_slice(),
-                    i as i64,
-                    chunk_digest.as_slice(),
-                    *chunk_size as i64,
-                ],
-            )?;
-        }
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        insert_file_chunks(&tx, file_digest, chunks)?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Read a file's data by concatenating its chunks in order.
     pub fn read_file_data(&self, file_digest: &[u8; 32]) -> color_eyre::Result<Vec<u8>> {
-        let db = self.db.lock().expect("db lock");
-        let mut stmt = db.prepare(
-            "SELECT chunk_digest, chunk_size FROM file_chunks WHERE file_digest = ?1 ORDER BY \
-             chunk_index",
-        )?;
-        let chunks: Vec<(Vec<u8>, i64)> = stmt
-            .query_map(params![file_digest.as_slice()], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
-            .collect::<Result<_, _>>()?;
-        drop(stmt);
-        drop(db);
+        let chunks: Vec<Vec<u8>> = {
+            let db = self.db();
+            let mut stmt = db.prepare_cached(
+                "SELECT chunk_digest FROM file_chunks WHERE file_digest = ?1 ORDER BY chunk_index",
+            )?;
+            stmt.query_map(params![file_digest.as_slice()], |row| row.get(0))?
+                .collect::<Result<_, _>>()?
+        };
 
         let mut data = Vec::new();
-        for (chunk_digest_vec, _size) in chunks {
+        for chunk_digest_vec in chunks {
             let chunk_digest: [u8; 32] = chunk_digest_vec
                 .as_slice()
                 .try_into()
                 .map_err(|_| color_eyre::eyre::eyre!("invalid chunk digest length"))?;
             let chunk_data = self.get_chunk(&chunk_digest)?.ok_or_else(|| {
-                color_eyre::eyre::eyre!("missing chunk {}", hex_encode(&chunk_digest))
+                color_eyre::eyre::eyre!("missing chunk {}", HEXLOWER.encode(&chunk_digest))
             })?;
             data.extend_from_slice(&chunk_data);
         }
@@ -176,275 +176,167 @@ impl ChunkStore {
         Ok(data)
     }
 
-    /// Reconstruct a `NarNode` tree from a `CaNode` root.
-    ///
-    /// Uses directory and file-chunk metadata stored in the local database,
-    /// and chunk data from the local chunk store on disk.
-    ///
-    /// Note: production code now uses `write_nar_streaming()` with the
-    /// `ChunkReader` impl instead. This method is retained for tests.
-    #[cfg(test)]
-    pub fn reconstruct_node(&self, ca_node: &CaNode) -> color_eyre::Result<NarNode> {
-        let node = ca_node
-            .node
-            .as_ref()
-            .ok_or_else(|| color_eyre::eyre::eyre!("CaNode has no node variant"))?;
-
-        match node {
-            ekapkgs_protocol::ekapkgs::v1::ca_node::Node::File(file) => {
-                let digest = file
-                    .digest
-                    .as_ref()
-                    .ok_or_else(|| color_eyre::eyre::eyre!("CaFileNode missing digest"))?;
-                let file_digest: [u8; 32] = digest
-                    .digest
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| color_eyre::eyre::eyre!("invalid digest length"))?;
-
-                let data = self.read_file_data(&file_digest)?;
-
-                Ok(NarNode::Regular {
-                    executable: file.executable,
-                    data,
-                })
-            },
-
-            ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Directory(dir) => {
-                let digest = dir
-                    .digest
-                    .as_ref()
-                    .ok_or_else(|| color_eyre::eyre::eyre!("CaDirectoryNode missing digest"))?;
-                let dir_digest: [u8; 32] = digest
-                    .digest
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| color_eyre::eyre::eyre!("invalid digest length"))?;
-
-                let ca_dir = self.load_directory(&dir_digest)?;
-                let mut entries = Vec::new();
-
-                for ca_entry in &ca_dir.entries {
-                    let child = ca_entry
-                        .node
-                        .as_ref()
-                        .ok_or_else(|| color_eyre::eyre::eyre!("directory entry missing node"))?;
-                    let child_node = self.reconstruct_node(child)?;
-                    entries.push(NarDirectoryEntry {
-                        name: ca_entry.name.clone(),
-                        node: child_node,
-                    });
-                }
-
-                entries.sort_by(|a, b| a.name.cmp(&b.name));
-                Ok(NarNode::Directory { entries })
-            },
-
-            ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Symlink(symlink) => {
-                Ok(NarNode::Symlink {
-                    target: symlink.target.clone(),
-                })
-            },
-        }
-    }
-
     /// Index all directory and file-chunk metadata from a `ChunkNegotiateResponse`.
     ///
     /// Call this after receiving the negotiate response and before downloading
     /// chunks, so that directory/file metadata is available for NAR reassembly.
     pub fn index_response(&self, response: &ChunkNegotiateResponse) -> color_eyre::Result<()> {
-        // Store all directories.
+        let mut db = self.db();
+        let tx = db.transaction()?;
+
         for dir_data in &response.directories {
-            let Some(digest_msg) = &dir_data.digest else {
-                continue;
-            };
-            let Ok(digest): Result<[u8; 32], _> = digest_msg.digest.as_slice().try_into() else {
+            let Some(digest) = dir_data.digest.as_ref().and_then(B3Digest::to_array) else {
                 continue;
             };
             if let Some(dir) = &dir_data.directory {
-                let encoded = dir.encode_to_vec();
-                self.store_directory(&digest, &encoded)?;
+                insert_directory(&tx, &digest, &dir.encode_to_vec())?;
             }
         }
 
-        // Store all file-to-chunk mappings.
         for mapping in &response.file_chunk_mappings {
-            let Some(file_digest_msg) = &mapping.file_digest else {
-                continue;
-            };
-            let Ok(file_digest): Result<[u8; 32], _> = file_digest_msg.digest.as_slice().try_into()
+            let Some(file_digest) = mapping.file_digest.as_ref().and_then(B3Digest::to_array)
             else {
                 continue;
             };
-
             let chunks: Vec<([u8; 32], u64)> = mapping
                 .chunks
                 .iter()
-                .filter_map(|cm| {
-                    let d = cm.digest.as_ref()?;
-                    let digest: [u8; 32] = d.digest.as_slice().try_into().ok()?;
-                    Some((digest, cm.size))
-                })
+                .filter_map(|cm| Some((cm.digest.as_ref()?.to_array()?, cm.size)))
                 .collect();
-
-            if !chunks.is_empty() {
-                self.store_file_chunks(&file_digest, &chunks)?;
-            }
+            insert_file_chunks(&tx, &file_digest, &chunks)?;
         }
 
+        tx.commit()?;
         Ok(())
     }
 
-    /// Record a CAS path mapping so its chunks are included in future
-    /// `have_chunks` negotiation requests.
-    pub fn record_cas_path(&self, hash: &str, root_node: &CaNode) -> color_eyre::Result<()> {
-        let root_bytes = root_node.encode_to_vec();
+    /// Record CAS path mappings so their chunks are included in future
+    /// `have_chunks` negotiation requests, in one transaction. Re-recording
+    /// a path marks it as recently used for eviction.
+    pub fn record_cas_paths<'a>(
+        &self,
+        paths: impl IntoIterator<Item = (&'a str, &'a CaNode)>,
+    ) -> color_eyre::Result<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
 
-        let db = self.db.lock().expect("db lock");
-        db.execute(
-            "INSERT OR REPLACE INTO cas_paths (hash, root_node, added_at) VALUES (?1, ?2, ?3)",
-            params![hash, root_bytes, now as i64],
-        )?;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO cas_paths (hash, root_node, added_at) VALUES (?1, ?2, ?3)",
+            )?;
+            for (hash, root_node) in paths {
+                stmt.execute(params![hash, root_node.encode_to_vec(), now as i64])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
     /// Return total bytes stored in chunks.
     pub fn total_chunk_bytes(&self) -> color_eyre::Result<u64> {
-        let db = self.db.lock().expect("db lock");
+        let db = self.db();
         let total: i64 = db.query_row("SELECT COALESCE(SUM(size), 0) FROM chunks", [], |row| {
             row.get(0)
         })?;
         Ok(total as u64)
     }
 
-    /// Evict oldest CAS path entries until total chunk size is under
-    /// `target_bytes`. Returns the number of bytes freed.
+    /// Evict least recently used CAS paths until the chunks still needed by
+    /// the remaining paths total at most `target_bytes`, then delete every
+    /// chunk, file mapping and directory no remaining path references.
+    /// Returns the number of chunk bytes freed.
     pub fn evict_to_size(&self, target_bytes: u64) -> color_eyre::Result<u64> {
-        let current = self.total_chunk_bytes()?;
-        if current <= target_bytes {
+        if self.total_chunk_bytes()? <= target_bytes {
             return Ok(0);
         }
 
-        let db = self.db.lock().expect("db lock");
+        let mut db = self.db();
 
-        // Load paths ordered by age (oldest first).
-        let mut stmt = db.prepare("SELECT hash FROM cas_paths ORDER BY added_at ASC")?;
-        let hashes: Vec<String> = stmt
-            .query_map([], |row| row.get(0))?
-            .filter_map(std::result::Result::ok)
-            .collect();
-        drop(stmt);
+        let chunk_sizes: HashMap<Vec<u8>, u64> = db
+            .prepare("SELECT digest, size FROM chunks")?
+            .query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)))?
+            .collect::<Result<_, _>>()?;
 
-        let mut total_freed: u64 = 0;
-        let to_free = current - target_bytes;
+        // Newest first: keep paths while their chunks fit under the target.
+        let paths: Vec<(String, Vec<u8>)> = db
+            .prepare("SELECT hash, root_node FROM cas_paths ORDER BY added_at DESC, hash")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
 
-        for hash in &hashes {
-            if total_freed >= to_free {
-                break;
-            }
-
-            let tx = db.unchecked_transaction()?;
-
-            // Collect file digests for this path's root node.
-            let root_bytes: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT root_node FROM cas_paths WHERE hash = ?1",
-                    params![hash],
-                    |row| row.get(0),
-                )
-                .ok();
-
-            let Some(root_bytes) = root_bytes else {
+        let mut kept = Reachable::default();
+        let mut kept_chunks: HashSet<Vec<u8>> = HashSet::new();
+        let mut kept_bytes = 0u64;
+        let mut evict: Vec<String> = Vec::new();
+        for (hash, root_bytes) in paths {
+            if !evict.is_empty() {
+                evict.push(hash);
                 continue;
-            };
-
-            // Collect file digests from the tree.
-            let mut file_digests = Vec::new();
-            if let Ok(root_node) = CaNode::decode(root_bytes.as_slice()) {
-                collect_file_digests(&root_node, &db, &mut file_digests);
             }
-
-            // Delete the cas_paths row.
-            tx.execute("DELETE FROM cas_paths WHERE hash = ?1", params![hash])?;
-
-            // Collect chunk digests, then clean up orphans.
-            let mut chunk_digests = Vec::new();
-            for file_digest in &file_digests {
-                let mut cstmt =
-                    tx.prepare("SELECT chunk_digest FROM file_chunks WHERE file_digest = ?1")?;
-                let chunks: Vec<Vec<u8>> = cstmt
-                    .query_map(params![file_digest.as_slice()], |row| row.get(0))?
-                    .filter_map(std::result::Result::ok)
-                    .collect();
-                drop(cstmt);
-                for c in chunks {
-                    if let Ok(d) = <[u8; 32]>::try_from(c.as_slice()) {
-                        chunk_digests.push(d);
-                    }
-                }
-
-                // Only delete file_chunks when no other cas_path could
-                // reference this file. Checking properly would require
-                // walking every remaining path's CaNode tree, so we use
-                // a conservative heuristic: delete only when this was the
-                // last cas_path overall.
-                let other_paths_exist: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM cas_paths WHERE hash != ?1)",
-                    params![hash],
-                    |row| row.get(0),
-                )?;
-                if !other_paths_exist {
-                    tx.execute(
-                        "DELETE FROM file_chunks WHERE file_digest = ?1",
-                        params![file_digest.as_slice()],
-                    )?;
-                }
+            let mut reach = Reachable::default();
+            if let Ok(root) = CaNode::decode(root_bytes.as_slice()) {
+                reach.walk(&root, &db)?;
             }
-
-            // Delete orphaned chunks.
-            for chunk_digest in &chunk_digests {
-                let still_ref: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM file_chunks WHERE chunk_digest = ?1)",
-                    params![chunk_digest.as_slice()],
-                    |row| row.get(0),
-                )?;
-                if !still_ref {
-                    let size: Option<i64> = tx
-                        .query_row(
-                            "SELECT size FROM chunks WHERE digest = ?1",
-                            params![chunk_digest.as_slice()],
-                            |row| row.get(0),
-                        )
-                        .ok();
-                    tx.execute(
-                        "DELETE FROM chunks WHERE digest = ?1",
-                        params![chunk_digest.as_slice()],
-                    )?;
-                    if let Some(s) = size {
-                        total_freed += s as u64;
-                    }
-                    let hex = hex_encode(chunk_digest);
-                    let path = self.chunk_path(&hex);
-                    let _ = std::fs::remove_file(path);
-                }
+            let chunks = file_chunk_digests(&db, &reach.files)?;
+            let added: u64 = chunks
+                .iter()
+                .filter(|c| !kept_chunks.contains(*c))
+                .filter_map(|c| chunk_sizes.get(c))
+                .sum();
+            if kept_bytes + added > target_bytes {
+                evict.push(hash);
+                continue;
             }
-
-            tx.commit()?;
+            kept_bytes += added;
+            kept_chunks.extend(chunks);
+            kept.files.extend(reach.files);
+            kept.dirs.extend(reach.dirs);
         }
 
-        Ok(total_freed)
+        let tx = db.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM cas_paths WHERE hash = ?1")?;
+            for hash in &evict {
+                stmt.execute(params![hash])?;
+            }
+        }
+        delete_unreferenced(&tx, "file_chunks", "file_digest", &kept.files)?;
+        delete_unreferenced(&tx, "directories", "digest", &kept.dirs)?;
+
+        let orphans: Vec<(Vec<u8>, i64)> = tx
+            .prepare(
+                "SELECT digest, size FROM chunks WHERE NOT EXISTS (SELECT 1 FROM file_chunks \
+                 WHERE file_chunks.chunk_digest = chunks.digest)",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut freed = 0u64;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM chunks WHERE digest = ?1")?;
+            for (digest, size) in &orphans {
+                stmt.execute(params![digest])?;
+                freed += *size as u64;
+            }
+        }
+        tx.commit()?;
+        drop(db);
+
+        for (digest, _) in &orphans {
+            if let Ok(d) = <[u8; 32]>::try_from(digest.as_slice()) {
+                let _ = std::fs::remove_file(self.chunk_path(&d));
+            }
+        }
+
+        Ok(freed)
     }
 
-    fn chunk_path(&self, hex: &str) -> PathBuf {
-        let prefix = &hex[..4.min(hex.len())];
-        self.root
-            .join("chunks")
-            .join(prefix)
-            .join(format!("{hex}.chunk"))
+    fn chunk_path(&self, digest: &[u8; 32]) -> PathBuf {
+        self.root.join(ekapkgs_nix::decompose::chunk_rel_path(
+            &HEXLOWER.encode(digest),
+        ))
     }
 }
 
@@ -466,7 +358,8 @@ impl ChunkReader for ChunkStore {
 fn open_db(path: &Path) -> color_eyre::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA \
+         busy_timeout=5000;",
     )?;
     Ok(conn)
 }
@@ -498,54 +391,117 @@ fn create_tables(conn: &Connection) -> color_eyre::Result<()> {
     Ok(())
 }
 
-fn hex_encode(bytes: &[u8; 32]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+fn insert_directory(conn: &Connection, digest: &[u8; 32], data: &[u8]) -> color_eyre::Result<()> {
+    conn.prepare_cached("INSERT OR IGNORE INTO directories (digest, data) VALUES (?1, ?2)")?
+        .execute(params![digest.as_slice(), data])?;
+    Ok(())
 }
 
-/// Recursively collect file digests from a CaNode tree.
-fn collect_file_digests(ca_node: &CaNode, db: &Connection, out: &mut Vec<[u8; 32]>) {
-    let Some(node) = ca_node.node.as_ref() else {
-        return;
-    };
-    match node {
-        ekapkgs_protocol::ekapkgs::v1::ca_node::Node::File(file) => {
-            if let Some(digest) = &file.digest {
-                if let Ok(d) = <[u8; 32]>::try_from(digest.digest.as_slice()) {
-                    out.push(d);
+fn insert_file_chunks(
+    conn: &Connection,
+    file_digest: &[u8; 32],
+    chunks: &[([u8; 32], u64)],
+) -> color_eyre::Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT OR IGNORE INTO file_chunks (file_digest, chunk_index, chunk_digest, chunk_size) \
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (i, (chunk_digest, chunk_size)) in chunks.iter().enumerate() {
+        stmt.execute(params![
+            file_digest.as_slice(),
+            i as i64,
+            chunk_digest.as_slice(),
+            *chunk_size as i64,
+        ])?;
+    }
+    Ok(())
+}
+
+/// The chunk digests of `files`.
+fn file_chunk_digests(
+    conn: &Connection,
+    files: &HashSet<[u8; 32]>,
+) -> color_eyre::Result<HashSet<Vec<u8>>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT chunk_digest FROM file_chunks WHERE file_digest = ?1")?;
+    let mut out = HashSet::new();
+    for file in files {
+        for digest in stmt.query_map(params![file.as_slice()], |row| row.get(0))? {
+            out.insert(digest?);
+        }
+    }
+    Ok(out)
+}
+
+/// Delete the rows of `table` whose `column` digest is not in `keep`.
+fn delete_unreferenced(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    keep: &HashSet<[u8; 32]>,
+) -> color_eyre::Result<()> {
+    let present: Vec<Vec<u8>> = conn
+        .prepare(&format!("SELECT DISTINCT {column} FROM {table}"))?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut stmt = conn.prepare(&format!("DELETE FROM {table} WHERE {column} = ?1"))?;
+    for digest in present {
+        let kept = <[u8; 32]>::try_from(digest.as_slice()).is_ok_and(|d| keep.contains(&d));
+        if !kept {
+            stmt.execute(params![digest])?;
+        }
+    }
+    Ok(())
+}
+
+/// The file and directory digests reachable from CaNode roots.
+#[derive(Default)]
+struct Reachable {
+    files: HashSet<[u8; 32]>,
+    dirs: HashSet<[u8; 32]>,
+}
+
+impl Reachable {
+    /// Add everything reachable from `ca_node`, reading directories from
+    /// the database. Directories that are missing or undecodable are
+    /// treated as empty.
+    fn walk(&mut self, ca_node: &CaNode, db: &Connection) -> color_eyre::Result<()> {
+        match ca_node.node.as_ref() {
+            Some(Node::File(file)) => {
+                if let Some(d) = file.digest.as_ref().and_then(B3Digest::to_array) {
+                    self.files.insert(d);
                 }
-            }
-        },
-        ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Directory(dir) => {
-            if let Some(digest) = &dir.digest {
-                if let Ok(d) = <[u8; 32]>::try_from(digest.digest.as_slice()) {
-                    let data: Option<Vec<u8>> = db
-                        .query_row(
-                            "SELECT data FROM directories WHERE digest = ?1",
-                            params![d.as_slice()],
-                            |row| row.get(0),
-                        )
-                        .ok();
-                    if let Some(data) = data {
-                        if let Ok(ca_dir) = CaDirectory::decode(data.as_slice()) {
-                            for entry in &ca_dir.entries {
-                                if let Some(child) = &entry.node {
-                                    collect_file_digests(child, db, out);
-                                }
-                            }
-                        }
+            },
+            Some(Node::Directory(dir)) => {
+                let Some(d) = dir.digest.as_ref().and_then(B3Digest::to_array) else {
+                    return Ok(());
+                };
+                if !self.dirs.insert(d) {
+                    return Ok(());
+                }
+                let data: Option<Vec<u8>> = db
+                    .prepare_cached("SELECT data FROM directories WHERE digest = ?1")?
+                    .query_row(params![d.as_slice()], |row| row.get(0))
+                    .ok();
+                if let Some(ca_dir) =
+                    data.and_then(|data| CaDirectory::decode(data.as_slice()).ok())
+                {
+                    for child in ca_dir.entries.iter().filter_map(|e| e.node.as_ref()) {
+                        self.walk(child, db)?;
                     }
                 }
-            }
-        },
-        ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Symlink(_) => {},
+            },
+            Some(Node::Symlink(_)) | None => {},
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ekapkgs_nix::nar::write_nar;
+    use ekapkgs_nix::nar::{NarDirectoryEntry, NarNode, write_nar_streaming};
     use ekapkgs_protocol::ekapkgs::v1::{
-        B3Digest, CaDirectoryEntry, CaDirectoryNode, CaFileNode, CaSymlinkNode,
+        CaDirectoryEntry, CaDirectoryNode, CaFileNode, CaSymlinkNode,
     };
 
     use super::*;
@@ -554,6 +510,23 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let store = ChunkStore::open_at(dir.path().to_path_buf()).unwrap();
         (dir, store)
+    }
+
+    /// Reassemble `root` into a NAR and parse it back.
+    fn reassemble(store: &ChunkStore, root: &CaNode) -> NarNode {
+        let mut nar = Vec::new();
+        write_nar_streaming(&mut nar, root, store).unwrap();
+        ekapkgs_nix::nar::parse_nar(&nar).unwrap()
+    }
+
+    fn file_node(digest: [u8; 32], size: u64, executable: bool) -> CaNode {
+        CaNode {
+            node: Some(Node::File(CaFileNode {
+                digest: Some(B3Digest::from(digest)),
+                size,
+                executable,
+            })),
+        }
     }
 
     #[test]
@@ -566,13 +539,20 @@ mod tests {
 
     #[test]
     fn store_and_get_chunk() {
-        let (_dir, store) = setup();
+        let (dir, store) = setup();
         let data = b"hello chunk data";
         let digest = *blake3::hash(data).as_bytes();
 
         store.store_chunk(&digest, data).unwrap();
         let retrieved = store.get_chunk(&digest).unwrap().unwrap();
         assert_eq!(retrieved, data);
+
+        // Stored at the shared layout, with no temporary files left over.
+        let hex = HEXLOWER.encode(&digest);
+        let path = dir.path().join(format!("chunks/{}/{hex}.chunk", &hex[..4]));
+        assert!(path.exists());
+        let siblings = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(siblings, 1);
     }
 
     #[test]
@@ -606,13 +586,11 @@ mod tests {
 
         let ca_dir = CaDirectory {
             entries: vec![CaDirectoryEntry {
-                name: "hello.txt".to_string(),
+                name: "hello.txt".to_owned(),
                 node: Some(CaNode {
-                    node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Symlink(
-                        CaSymlinkNode {
-                            target: "/tmp".to_string(),
-                        },
-                    )),
+                    node: Some(Node::Symlink(CaSymlinkNode {
+                        target: "/tmp".to_owned(),
+                    })),
                 }),
             }],
         };
@@ -657,18 +635,15 @@ mod tests {
         let (_dir, store) = setup();
 
         let ca_node = CaNode {
-            node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Symlink(
-                CaSymlinkNode {
-                    target: "/nix/store/abc123".to_string(),
-                },
-            )),
+            node: Some(Node::Symlink(CaSymlinkNode {
+                target: "/nix/store/abc123".to_owned(),
+            })),
         };
 
-        let nar_node = store.reconstruct_node(&ca_node).unwrap();
         assert_eq!(
-            nar_node,
+            reassemble(&store, &ca_node),
             NarNode::Symlink {
-                target: "/nix/store/abc123".to_string(),
+                target: "/nix/store/abc123".to_owned(),
             }
         );
     }
@@ -686,21 +661,9 @@ mod tests {
             .store_file_chunks(&file_digest, &[(chunk_digest, file_content.len() as u64)])
             .unwrap();
 
-        let ca_node = CaNode {
-            node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::File(
-                CaFileNode {
-                    digest: Some(B3Digest {
-                        digest: file_digest.to_vec(),
-                    }),
-                    size: file_content.len() as u64,
-                    executable: true,
-                },
-            )),
-        };
-
-        let nar_node = store.reconstruct_node(&ca_node).unwrap();
+        let ca_node = file_node(file_digest, file_content.len() as u64, true);
         assert_eq!(
-            nar_node,
+            reassemble(&store, &ca_node),
             NarNode::Regular {
                 executable: true,
                 data: file_content.to_vec(),
@@ -725,27 +688,15 @@ mod tests {
         let ca_dir = CaDirectory {
             entries: vec![
                 CaDirectoryEntry {
-                    name: "data.txt".to_string(),
-                    node: Some(CaNode {
-                        node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::File(
-                            CaFileNode {
-                                digest: Some(B3Digest {
-                                    digest: file_digest.to_vec(),
-                                }),
-                                size: file_data.len() as u64,
-                                executable: false,
-                            },
-                        )),
-                    }),
+                    name: "data.txt".to_owned(),
+                    node: Some(file_node(file_digest, file_data.len() as u64, false)),
                 },
                 CaDirectoryEntry {
-                    name: "link".to_string(),
+                    name: "link".to_owned(),
                     node: Some(CaNode {
-                        node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Symlink(
-                            CaSymlinkNode {
-                                target: "data.txt".to_string(),
-                            },
-                        )),
+                        node: Some(Node::Symlink(CaSymlinkNode {
+                            target: "data.txt".to_owned(),
+                        })),
                     }),
                 },
             ],
@@ -757,42 +708,30 @@ mod tests {
 
         // Build root CaNode.
         let root = CaNode {
-            node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Directory(
-                CaDirectoryNode {
-                    digest: Some(B3Digest {
-                        digest: dir_digest.to_vec(),
-                    }),
-                    size: 2,
-                },
-            )),
+            node: Some(Node::Directory(CaDirectoryNode {
+                digest: Some(B3Digest::from(dir_digest)),
+                size: 2,
+            })),
         };
 
-        let nar_node = store.reconstruct_node(&root).unwrap();
-        let nar_bytes = write_nar(&nar_node);
-
-        // Verify the reconstructed NAR matches what we expect.
         let expected = NarNode::Directory {
             entries: vec![
                 NarDirectoryEntry {
-                    name: "data.txt".to_string(),
+                    name: "data.txt".to_owned(),
                     node: NarNode::Regular {
                         executable: false,
                         data: file_data.to_vec(),
                     },
                 },
                 NarDirectoryEntry {
-                    name: "link".to_string(),
+                    name: "link".to_owned(),
                     node: NarNode::Symlink {
-                        target: "data.txt".to_string(),
+                        target: "data.txt".to_owned(),
                     },
                 },
             ],
         };
-        assert_eq!(nar_node, expected);
-
-        // Also verify NAR bytes roundtrip.
-        let parsed = ekapkgs_nix::nar::parse_nar(&nar_bytes).unwrap();
-        assert_eq!(parsed, expected);
+        assert_eq!(reassemble(&store, &root), expected);
     }
 
     #[test]
@@ -800,19 +739,17 @@ mod tests {
         let (dir, store) = setup();
 
         let root = CaNode {
-            node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Symlink(
-                CaSymlinkNode {
-                    target: "/test".to_string(),
-                },
-            )),
+            node: Some(Node::Symlink(CaSymlinkNode {
+                target: "/test".to_owned(),
+            })),
         };
 
-        store.record_cas_path("abc123", &root).unwrap();
+        store.record_cas_paths([("abc123", &root)]).unwrap();
 
         // Reopen the store and verify the path persists.
         drop(store);
         let store2 = ChunkStore::open_at(dir.path().to_path_buf()).unwrap();
-        let db = store2.db.lock().expect("db lock");
+        let db = store2.db();
         let count: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM cas_paths WHERE hash = 'abc123'",
@@ -835,5 +772,117 @@ mod tests {
 
         let digests = store.all_chunk_digests().unwrap();
         assert_eq!(digests.len(), 1);
+    }
+
+    /// Store a single-file CAS path made of `chunks` (each 100 bytes, filled
+    /// with the given byte) and record it with `added_at`.
+    fn add_path(store: &ChunkStore, hash: &str, chunks: &[u8], added_at: i64) -> CaNode {
+        let mut metas = Vec::new();
+        for &c in chunks {
+            let data = vec![c; 100];
+            let digest = *blake3::hash(&data).as_bytes();
+            store.store_chunk(&digest, &data).unwrap();
+            metas.push((digest, 100));
+        }
+        let file_digest = *blake3::hash(hash.as_bytes()).as_bytes();
+        store.store_file_chunks(&file_digest, &metas).unwrap();
+        let root = file_node(file_digest, 100 * chunks.len() as u64, false);
+        store.record_cas_paths([(hash, &root)]).unwrap();
+        store
+            .db()
+            .execute(
+                "UPDATE cas_paths SET added_at = ?1 WHERE hash = ?2",
+                params![added_at, hash],
+            )
+            .unwrap();
+        root
+    }
+
+    fn cas_path_hashes(store: &ChunkStore) -> Vec<String> {
+        let db = store.db();
+        let mut stmt = db
+            .prepare("SELECT hash FROM cas_paths ORDER BY hash")
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn evict_under_target_is_a_no_op() {
+        let (_dir, store) = setup();
+        add_path(&store, "a", &[1, 2], 1);
+        assert_eq!(store.evict_to_size(1000).unwrap(), 0);
+        assert_eq!(cas_path_hashes(&store), ["a"]);
+        assert_eq!(store.total_chunk_bytes().unwrap(), 200);
+    }
+
+    #[test]
+    fn evict_removes_oldest_paths_and_their_chunks() {
+        let (dir, store) = setup();
+        add_path(&store, "old", &[1, 2], 1);
+        add_path(&store, "mid", &[3], 2);
+        let new = add_path(&store, "new", &[4, 5], 3);
+        assert_eq!(store.total_chunk_bytes().unwrap(), 500);
+
+        // Room for "new" and "mid" (300 bytes), not "old".
+        let freed = store.evict_to_size(300).unwrap();
+        assert_eq!(freed, 200);
+        assert_eq!(cas_path_hashes(&store), ["mid", "new"]);
+        assert_eq!(store.total_chunk_bytes().unwrap(), 300);
+
+        // The evicted path's chunk files are gone; kept paths still reassemble.
+        let gone = *blake3::hash(&[1u8; 100]).as_bytes();
+        assert!(store.get_chunk(&gone).unwrap().is_none());
+        let hex = HEXLOWER.encode(&gone);
+        assert!(
+            !dir.path()
+                .join(format!("chunks/{}/{hex}.chunk", &hex[..4]))
+                .exists()
+        );
+        let file_chunk_rows: i64 = store
+            .db()
+            .query_row("SELECT COUNT(*) FROM file_chunks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(file_chunk_rows, 3);
+        assert_eq!(
+            reassemble(&store, &new),
+            NarNode::Regular {
+                executable: false,
+                data: [vec![4u8; 100], vec![5u8; 100]].concat(),
+            }
+        );
+    }
+
+    #[test]
+    fn evict_keeps_chunks_shared_with_remaining_paths() {
+        let (_dir, store) = setup();
+        // "old" and "new" share chunk 2.
+        add_path(&store, "old", &[1, 2], 1);
+        add_path(&store, "new", &[2, 3], 2);
+        assert_eq!(store.total_chunk_bytes().unwrap(), 300);
+
+        let freed = store.evict_to_size(250).unwrap();
+        assert_eq!(freed, 100);
+        assert_eq!(cas_path_hashes(&store), ["new"]);
+        let shared = *blake3::hash(&[2u8; 100]).as_bytes();
+        assert!(store.get_chunk(&shared).unwrap().is_some());
+        assert_eq!(store.total_chunk_bytes().unwrap(), 200);
+    }
+
+    #[test]
+    fn evict_frees_orphaned_chunks_first() {
+        let (_dir, store) = setup();
+        add_path(&store, "a", &[1], 1);
+        // A chunk no path references, e.g. from an interrupted pull.
+        let data = vec![9u8; 100];
+        store
+            .store_chunk(blake3::hash(&data).as_bytes(), &data)
+            .unwrap();
+
+        let freed = store.evict_to_size(150).unwrap();
+        assert_eq!(freed, 100);
+        assert_eq!(cas_path_hashes(&store), ["a"]);
     }
 }

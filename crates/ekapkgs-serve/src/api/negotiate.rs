@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use data_encoding::HEXLOWER;
+use ekapkgs_nix::store::store_path_hash;
 use ekapkgs_protocol::ekapkgs::v1::cache_service_server::CacheService;
 use ekapkgs_protocol::ekapkgs::v1::{
     AllocatorStats, B3Digest, CaDirectoryData, CaPathMapping, CacheHistoryRequest,
@@ -17,6 +19,8 @@ use tonic::{Request, Response, Status};
 const NAR_CHUNK_SIZE: usize = 65_536;
 
 use crate::AppState;
+use crate::storage::ChannelWriter;
+use crate::storage::castore::CastoreBackend;
 
 pub struct NegotiateService {
     pub state: Arc<AppState>,
@@ -47,186 +51,26 @@ impl CacheService for NegotiateService {
             .with_label_values(&[])
             .observe(req.want.len() as f64);
 
-        let have_set: HashSet<&str> = req.have.iter().map(std::string::String::as_str).collect();
-
-        // If expand_closure is set, BFS from the want hashes through
-        // narinfo references to collect the full transitive runtime closure.
-        let want_hashes = if req.expand_closure {
-            expand_closure_hashes(&req.want, &have_set, &self.state)
-        } else {
-            req.want.clone()
-        };
-
-        let mut total_download_size: u64 = 0;
-        let mut total_nar_size: u64 = 0;
-
-        // Batch-query narinfo for all wanted paths on the blocking pool
-        // so we don't block the async runtime during DB I/O.
-        // Uses SQL IN clause batching when the backend supports it.
-        let query_state = Arc::clone(&self.state);
-        let want_hashes_owned = want_hashes.clone();
-        let (mut narinfo_results, unavailable) = tokio::task::spawn_blocking(move || {
-            query_state
-                .storage
-                .batch_get_narinfo(&want_hashes_owned)
-                .unwrap_or_else(|e| {
-                    tracing::warn!("batch_get_narinfo failed: {e}");
-                    (Vec::new(), want_hashes_owned)
-                })
-        })
-        .await
-        .map_err(|e| Status::internal(format!("spawn_blocking join: {e}")))?;
-
-        // Sign and build manifest entries (CPU-bound, runs on async thread).
-        let mut available: Vec<PathManifestEntry> = Vec::with_capacity(narinfo_results.len());
-        for (_hash, mut ni) in narinfo_results.drain(..) {
-            let fingerprint = crate::signing::NarInfoSigner::fingerprint(
-                &ni.store_path,
-                &ni.nar_hash,
-                ni.nar_size,
-                &ni.references,
-            );
-            self.state
-                .signer
-                .apply_signature(&mut ni.signatures, &fingerprint);
-
-            let compression = match ni.compression.as_str() {
-                "zstd" => Compression::Zstd as i32,
-                "xz" => Compression::Xz as i32,
-                "none" | "" => Compression::None as i32,
-                _ => Compression::Unspecified as i32,
-            };
-
-            total_download_size += ni.file_size;
-            total_nar_size += ni.nar_size;
-
-            available.push(PathManifestEntry {
-                store_path: ni.store_path,
-                nar_hash: ni.nar_hash,
-                nar_size: ni.nar_size,
-                references: ni.references,
-                signatures: ni.signatures,
-                cert_signature: None,
-                cert_signatures: Vec::new(),
-                ca: ni.ca.unwrap_or_default(),
-                url: ni.url,
-                compression,
-                file_hash: ni.file_hash,
-                file_size: ni.file_size,
-                delta_base_hash: String::new(),
-                delta_url: String::new(),
-                delta_size: 0,
-            });
-        }
-
-        // Apply certificate-based signatures if configured.
-        // Collect all signers (primary + additional for threshold signing).
-        let mut all_signers: Vec<&crate::signing::CertSigner> = Vec::new();
-        if let Some(ref cs) = self.state.cert_signer {
-            all_signers.push(cs);
-        }
-        all_signers.extend(self.state.cert_signers.iter());
-
-        let certificate_chain = self.state.cert_signer.as_ref().map(|cs| cs.chain.clone());
-        let certificate_chains: Vec<_> = all_signers.iter().map(|cs| cs.chain.clone()).collect();
-
-        for entry in &mut available {
-            let fingerprint = crate::signing::NarInfoSigner::fingerprint(
-                &entry.store_path,
-                &entry.nar_hash,
-                entry.nar_size,
-                &entry.references,
-            );
-            // Sign with each cert signer and collect all signatures.
-            let mut cert_sigs = Vec::new();
-            for cs in &all_signers {
-                cert_sigs.push(cs.sign(&fingerprint));
-            }
-            // Backward compat: set the singular field from the primary signer.
-            entry.cert_signature = cert_sigs.first().cloned();
-            entry.cert_signatures = cert_sigs;
-        }
-
-        // Build threshold policy if configured.
-        let threshold_policy = if self.state.signing_threshold > 0 {
-            let authorized_certs = all_signers
-                .iter()
-                .filter_map(|cs| cs.chain.signing_cert.clone())
-                .collect();
-            Some(ekapkgs_protocol::ekapkgs::v1::ThresholdPolicy {
-                threshold: self.state.signing_threshold,
-                authorized_certs,
-            })
-        } else {
-            None
-        };
-
-        // Record accesses for GC tracking.
-        if let Some(ref tracker) = self.state.gc_tracker {
-            for entry in &available {
-                if let Some(hash) = entry
-                    .store_path
-                    .rsplit('/')
-                    .next()
-                    .and_then(|b| b.split('-').next())
-                {
-                    tracker.record_access(hash);
-                }
-            }
-        }
-
-        // Build download plan: topological sort by references.
-        let download_plan = build_download_plan(&available, &have_set);
-
-        // If client supports CAS and backend has CAS data, include path mappings.
-        let ca_path_mappings = if req.supports_cas && self.state.storage.supports_cas() {
-            available
-                .iter()
-                .filter_map(|entry| {
-                    let hash = entry
-                        .store_path
-                        .rsplit('/')
-                        .next()
-                        .and_then(|b| b.split('-').next())?;
-                    let root_bytes = self.state.storage.get_cas_root(hash).ok()??;
-                    let root_node = prost::Message::decode(root_bytes.as_slice()).ok()?;
-                    Some(CaPathMapping {
-                        store_path_hash: hash.to_owned(),
-                        root_node: Some(root_node),
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        self.state
-            .metrics
-            .negotiate_paths_available
-            .with_label_values(&[])
-            .observe(available.len() as f64);
+        // Closure expansion (up to 50k narinfo lookups), the narinfo fetch,
+        // signing, CAS root lookups and planning all hit SQLite or burn CPU;
+        // run them on the blocking pool so the async workers stay free.
+        let state = Arc::clone(&self.state);
+        let (mut response, delta_candidates) =
+            tokio::task::spawn_blocking(move || negotiate_blocking(&state, &req))
+                .await
+                .map_err(|e| Status::internal(format!("spawn_blocking join: {e}")))?;
 
         // Compute delta transfers: for each available path, check if the client
         // has an older version of the same package that can serve as a delta base.
         compute_deltas(
             Arc::clone(&self.state),
-            &req.have,
-            &mut available,
-            &mut total_download_size,
+            delta_candidates,
+            &mut response.available,
+            &mut response.total_download_size,
         )
         .await;
 
-        Ok(Response::new(NegotiateResponse {
-            available,
-            unavailable,
-            certificate_chain,
-            certificate_chains,
-            threshold_policy,
-            download_plan: Some(download_plan),
-            total_download_size,
-            total_nar_size,
-            ca_path_mappings,
-        }))
+        Ok(Response::new(response))
     }
 
     async fn negotiate_chunks(
@@ -284,120 +128,93 @@ impl CacheService for NegotiateService {
             let set: std::collections::HashSet<[u8; 32]> = req
                 .have_chunks
                 .iter()
-                .filter_map(|d| d.digest.as_slice().try_into().ok())
+                .filter_map(B3Digest::to_array)
                 .collect();
             crate::storage::castore::ChunkHaveCheck::Exact(set)
         };
 
-        let mut path_mappings = Vec::new();
-        let mut unavailable = Vec::new();
-
-        // Collect root nodes for each wanted path.
-        let mut want_hashes = Vec::new();
-        for hash in &req.want {
-            match self.state.storage.get_cas_root(hash) {
-                Ok(Some(root_bytes)) => {
-                    if let Ok(root_node) = prost::Message::decode(root_bytes.as_slice()) {
-                        path_mappings.push(CaPathMapping {
-                            store_path_hash: hash.clone(),
-                            root_node: Some(root_node),
-                        });
-                        want_hashes.push(hash.as_str());
-                    } else {
-                        unavailable.push(hash.clone());
-                    }
-                },
-                Ok(None) => unavailable.push(hash.clone()),
-                Err(e) => {
-                    tracing::warn!("Failed to query CAS root for {hash}: {e}");
-                    unavailable.push(hash.clone());
-                },
+        // Look up the root node of each wanted path, then walk the Merkle
+        // trees in a single pass to find missing chunks and collect the
+        // directory/file metadata needed for client-side NAR reassembly.
+        // Both do heavy SQLite I/O, so they run on the blocking pool.
+        let state = Arc::clone(&self.state);
+        let want = req.want;
+        let (path_mappings, unavailable, walk_result) = tokio::task::spawn_blocking(move || {
+            let castore = state
+                .castore()
+                .ok_or_else(|| "CAS storage not configured".to_owned())?;
+            let mut path_mappings = Vec::new();
+            let mut unavailable = Vec::new();
+            for hash in want {
+                match castore.get_root_node(&hash) {
+                    Ok(Some(root_node)) => path_mappings.push(CaPathMapping {
+                        store_path_hash: hash,
+                        root_node: Some(root_node),
+                    }),
+                    Ok(None) => unavailable.push(hash),
+                    Err(e) => {
+                        tracing::warn!("Failed to query CAS root for {hash}: {e}");
+                        unavailable.push(hash);
+                    },
+                }
             }
-        }
+            let walk = castore
+                .walk_cas_trees(
+                    path_mappings.iter().filter_map(|m| m.root_node.as_ref()),
+                    &have_check,
+                )
+                .map_err(|e| format!("CAS tree walk failed: {e}"))?;
+            Ok::<_, String>((path_mappings, unavailable, walk))
+        })
+        .await
+        .map_err(|e| Status::internal(format!("spawn_blocking join: {e}")))?
+        .map_err(Status::internal)?;
 
-        // Walk the Merkle trees in a single pass to find missing chunks and
-        // collect directory/file metadata needed for client-side NAR reassembly.
-        // Offloaded to the blocking pool since tree walks do heavy SQLite I/O.
-        let (missing_chunks, directories, file_chunk_mappings) =
-            if self.state.storage.supports_cas() {
-                let state = Arc::clone(&self.state);
-                let want_owned: Vec<String> = want_hashes.into_iter().map(String::from).collect();
-                let walk_result = tokio::task::spawn_blocking(move || {
-                    let castore = state
-                        .storage
-                        .as_any()
-                        .downcast_ref::<crate::storage::castore::CastoreBackend>()
-                        .expect("supports_cas but not CastoreBackend");
-                    let want_refs: Vec<&str> = want_owned.iter().map(String::as_str).collect();
-                    castore.walk_cas_trees(&want_refs, &have_check)
-                })
-                .await
-                .map_err(|e| Status::internal(format!("spawn_blocking join: {e}")))?
-                .map_err(|e| Status::internal(format!("CAS tree walk failed: {e}")))?;
+        let (chunks, dirs_raw, file_maps_raw) = walk_result;
 
-                let (chunks, dirs_raw, file_maps_raw) = walk_result;
+        let missing_chunks: Vec<ChunkDownload> = chunks
+            .into_iter()
+            .map(|cm| {
+                let hex = cm
+                    .digest
+                    .as_ref()
+                    .map(|d| HEXLOWER.encode(&d.digest))
+                    .unwrap_or_default();
+                ChunkDownload {
+                    digest: cm.digest,
+                    size: cm.size,
+                    url: format!("cas/chunk/{hex}"),
+                }
+            })
+            .collect();
 
-                let missing: Vec<ChunkDownload> = chunks
+        let directories = dirs_raw
+            .into_iter()
+            .map(|(digest, dir)| CaDirectoryData {
+                digest: Some(digest.into()),
+                directory: Some(dir),
+            })
+            .collect();
+
+        let file_chunk_mappings = file_maps_raw
+            .into_iter()
+            .map(|(file_digest, chunks)| FileChunkMapping {
+                file_digest: Some(file_digest.into()),
+                chunks: chunks
                     .into_iter()
-                    .map(|cm| {
-                        let hex = cm
-                            .digest
-                            .as_ref()
-                            .map(|d| {
-                                d.digest
-                                    .iter()
-                                    .map(|b| format!("{b:02x}"))
-                                    .collect::<String>()
-                            })
-                            .unwrap_or_default();
-                        ChunkDownload {
-                            digest: cm.digest,
-                            size: cm.size,
-                            url: format!("cas/chunk/{hex}"),
-                        }
+                    .map(|(chunk_digest, chunk_size)| ChunkMeta {
+                        digest: Some(chunk_digest.into()),
+                        size: chunk_size,
                     })
-                    .collect();
-
-                let dirs = dirs_raw
-                    .into_iter()
-                    .map(|(digest, dir)| CaDirectoryData {
-                        digest: Some(B3Digest {
-                            digest: digest.to_vec(),
-                        }),
-                        directory: Some(dir),
-                    })
-                    .collect();
-
-                let mappings = file_maps_raw
-                    .into_iter()
-                    .map(|(file_digest, chunks)| FileChunkMapping {
-                        file_digest: Some(B3Digest {
-                            digest: file_digest.to_vec(),
-                        }),
-                        chunks: chunks
-                            .into_iter()
-                            .map(|(chunk_digest, chunk_size)| ChunkMeta {
-                                digest: Some(B3Digest {
-                                    digest: chunk_digest.to_vec(),
-                                }),
-                                size: chunk_size,
-                            })
-                            .collect(),
-                    })
-                    .collect();
-
-                (missing, dirs, mappings)
-            } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
+                    .collect(),
+            })
+            .collect();
 
         let total_chunk_size: u64 = missing_chunks.iter().map(|c| c.size).sum();
 
         // Record accesses for GC tracking on successful chunk negotiations.
-        if let Some(ref tracker) = self.state.gc_tracker {
-            for mapping in &path_mappings {
-                tracker.record_access(&mapping.store_path_hash);
-            }
+        for mapping in &path_mappings {
+            self.state.record_access(&mapping.store_path_hash);
         }
 
         Ok(Response::new(ChunkNegotiateResponse {
@@ -431,9 +248,7 @@ impl CacheService for NegotiateService {
                 if let Some(delta_data) = delta {
                     drop(permit);
                     send_nar_chunks(&tx, &hash, &delta_data, true).await;
-                    if let Some(ref tracker) = state.gc_tracker {
-                        tracker.record_access(&hash);
-                    }
+                    state.record_access(&hash);
                     continue;
                 }
 
@@ -474,13 +289,13 @@ impl CacheService for NegotiateService {
                     let _permit = permit; // keep permit alive during write
                     // Write NAR chunks into a ChannelWriter backed by
                     // blocking_send on the tokio mpsc sender.
-                    let mut writer = TokioChannelWriter::new(NAR_CHUNK_SIZE, nar_tx);
+                    let mut writer = ChannelWriter::new(NAR_CHUNK_SIZE, nar_tx);
                     let mut bw = std::io::BufWriter::with_capacity(NAR_CHUNK_SIZE, &mut writer);
                     match st.storage.write_nar_to(&nar_url_clone, &mut bw) {
                         Ok(true) => {
                             let _ = std::io::Write::flush(&mut bw);
                             drop(bw);
-                            writer.flush_final();
+                            let _ = writer.flush_final();
                         },
                         Ok(false) => {
                             tracing::warn!("StreamNars: NAR not found for {h2}");
@@ -522,9 +337,7 @@ impl CacheService for NegotiateService {
                     return;
                 }
 
-                if let Some(ref tracker) = state.gc_tracker {
-                    tracker.record_access(&hash);
-                }
+                state.record_access(&hash);
             }
         });
 
@@ -595,39 +408,32 @@ impl CacheService for NegotiateService {
         &self,
         _request: Request<CacheStatusRequest>,
     ) -> Result<Response<CacheStatusResponse>, Status> {
-        let storage = &self.state.storage;
-
         // Determine backend type and gather CAS-specific stats.
-        let mut resp = CacheStatusResponse::default();
+        let mut resp = CacheStatusResponse {
+            backend: self.state.storage.kind().to_owned(),
+            ..CacheStatusResponse::default()
+        };
 
-        if storage.supports_cas() {
-            resp.backend = "castore".to_owned();
-            if let Some(cas) = storage
-                .as_any()
-                .downcast_ref::<crate::storage::castore::CastoreBackend>()
-            {
-                let s = cas.cache_stats();
-                resp.store_paths = s.paths;
-                resp.total_nar_size = s.nar_size;
-                resp.chunks = s.chunks;
-                resp.chunk_bytes = s.chunk_bytes;
-                resp.unique_files = s.unique_files;
-                resp.total_file_chunk_refs = s.file_chunk_refs;
-                resp.disk_bytes = s.disk_bytes;
-                resp.inline_chunks = s.inline_chunks;
-                resp.compressed_chunks = s.compressed_chunks;
-                resp.pack_bytes = s.pack_bytes;
-                resp.pack_dead_bytes = s.pack_dead_bytes;
-                // Per-level fields (14-17) are deprecated; left at 0.
-            }
-        } else if storage
-            .as_any()
-            .downcast_ref::<crate::storage::nix_store::NixStoreBackend>()
-            .is_some()
-        {
-            resp.backend = "nix-store".to_owned();
-        } else {
-            resp.backend = "filesystem".to_owned();
+        // Refreshing the stats scans the database; keep it off the async
+        // workers.
+        let state = Arc::clone(&self.state);
+        let stats =
+            tokio::task::spawn_blocking(move || state.castore().map(CastoreBackend::cache_stats))
+                .await
+                .map_err(|e| Status::internal(format!("spawn_blocking join: {e}")))?;
+        if let Some(s) = stats {
+            resp.store_paths = s.paths;
+            resp.total_nar_size = s.nar_size;
+            resp.chunks = s.chunks;
+            resp.chunk_bytes = s.chunk_bytes;
+            resp.unique_files = s.unique_files;
+            resp.total_file_chunk_refs = s.file_chunk_refs;
+            resp.disk_bytes = s.disk_bytes;
+            resp.inline_chunks = s.inline_chunks;
+            resp.compressed_chunks = s.compressed_chunks;
+            resp.pack_bytes = s.pack_bytes;
+            resp.pack_dead_bytes = s.pack_dead_bytes;
+            // Per-level fields (14-17) are deprecated; left at 0.
         }
 
         // Read GC metrics from prometheus counters.
@@ -753,11 +559,7 @@ fn memory_stats(state: &AppState) -> MemoryStats {
     let process = ProcessMemory::read();
     let mut components = Vec::new();
 
-    if let Some(cas) = state
-        .storage
-        .as_any()
-        .downcast_ref::<crate::storage::castore::CastoreBackend>()
-    {
+    if let Some(cas) = state.castore() {
         components.extend(cas.memory_components());
     }
 
@@ -841,11 +643,7 @@ fn memory_stats(state: &AppState) -> MemoryStats {
 /// by following narinfo references. Excludes hashes already in `have`.
 ///
 /// Uses BFS with a visited set to avoid cycles and redundant queries.
-fn expand_closure_hashes(
-    seeds: &[String],
-    have: &HashSet<&str>,
-    state: &Arc<AppState>,
-) -> Vec<String> {
+fn expand_closure_hashes(seeds: &[String], have: &HashSet<&str>, state: &AppState) -> Vec<String> {
     const MAX_CLOSURE_SIZE: usize = 50_000;
 
     let mut visited: HashSet<String> = HashSet::new();
@@ -880,11 +678,7 @@ fn expand_closure_hashes(
 
         // Enqueue referenced hashes not already visited or in `have`.
         for ref_path in &references {
-            let ref_hash = ref_path
-                .rsplit('/')
-                .next()
-                .and_then(|b| b.split('-').next())
-                .unwrap_or(ref_path);
+            let ref_hash = store_path_hash(ref_path).unwrap_or(ref_path);
             if !have.contains(ref_hash) && visited.insert(ref_hash.to_owned()) {
                 queue.push_back(ref_hash.to_owned());
             }
@@ -894,86 +688,217 @@ fn expand_closure_hashes(
     result
 }
 
+/// The blocking part of `Negotiate`: expand the closure, fetch and sign the
+/// narinfos, look up CAS roots, plan the download and pick delta candidates.
+/// The response's deltas are filled in afterwards by `compute_deltas`.
+fn negotiate_blocking(
+    state: &AppState,
+    req: &NegotiateRequest,
+) -> (NegotiateResponse, Vec<DeltaCandidate>) {
+    let have_set: HashSet<&str> = req.have.iter().map(String::as_str).collect();
+
+    // If expand_closure is set, BFS from the want hashes through
+    // narinfo references to collect the full transitive runtime closure.
+    let want_hashes = if req.expand_closure {
+        expand_closure_hashes(&req.want, &have_set, state)
+    } else {
+        req.want.clone()
+    };
+
+    // Batch-query narinfo for all wanted paths. Uses SQL IN clause batching
+    // when the backend supports it.
+    let (narinfo_results, unavailable) = state
+        .storage
+        .batch_get_narinfo(&want_hashes)
+        .unwrap_or_else(|e| {
+            tracing::warn!("batch_get_narinfo failed: {e}");
+            (Vec::new(), want_hashes.clone())
+        });
+
+    // Certificate signers: primary plus additional ones for threshold signing.
+    let all_signers: Vec<&crate::signing::CertSigner> = state
+        .cert_signer
+        .iter()
+        .chain(state.cert_signers.iter())
+        .collect();
+
+    let mut total_download_size: u64 = 0;
+    let mut total_nar_size: u64 = 0;
+
+    // Sign and build manifest entries. The fingerprint covers only the store
+    // path, NAR hash and size and references, so one serves both the narinfo
+    // signature and the certificate signatures.
+    let mut available: Vec<PathManifestEntry> = Vec::with_capacity(narinfo_results.len());
+    for (_hash, mut ni) in narinfo_results {
+        let fingerprint = crate::signing::NarInfoSigner::fingerprint(
+            &ni.store_path,
+            &ni.nar_hash,
+            ni.nar_size,
+            &ni.references,
+        );
+        state
+            .signer
+            .apply_signature(&mut ni.signatures, &fingerprint);
+        let cert_signatures: Vec<_> = all_signers.iter().map(|cs| cs.sign(&fingerprint)).collect();
+
+        let compression = match ni.compression.as_str() {
+            "zstd" => Compression::Zstd as i32,
+            "xz" => Compression::Xz as i32,
+            "none" | "" => Compression::None as i32,
+            _ => Compression::Unspecified as i32,
+        };
+
+        total_download_size += ni.file_size;
+        total_nar_size += ni.nar_size;
+
+        available.push(PathManifestEntry {
+            store_path: ni.store_path,
+            nar_hash: ni.nar_hash,
+            nar_size: ni.nar_size,
+            references: ni.references,
+            signatures: ni.signatures,
+            // Backward compat: the singular field holds the primary signer's.
+            cert_signature: cert_signatures.first().cloned(),
+            cert_signatures,
+            ca: ni.ca.unwrap_or_default(),
+            url: ni.url,
+            compression,
+            file_hash: ni.file_hash,
+            file_size: ni.file_size,
+            delta_base_hash: String::new(),
+            delta_url: String::new(),
+            delta_size: 0,
+        });
+    }
+
+    let certificate_chain = state.cert_signer.as_ref().map(|cs| cs.chain.clone());
+    let certificate_chains: Vec<_> = all_signers.iter().map(|cs| cs.chain.clone()).collect();
+
+    // Build threshold policy if configured.
+    let threshold_policy =
+        (state.signing_threshold > 0).then(|| ekapkgs_protocol::ekapkgs::v1::ThresholdPolicy {
+            threshold: state.signing_threshold,
+            authorized_certs: all_signers
+                .iter()
+                .filter_map(|cs| cs.chain.signing_cert.clone())
+                .collect(),
+        });
+
+    // Record accesses for GC tracking.
+    for entry in &available {
+        if let Some(hash) = store_path_hash(&entry.store_path) {
+            state.record_access(hash);
+        }
+    }
+
+    // Build download plan: topological sort by references.
+    let download_plan = build_download_plan(&available);
+
+    // If client supports CAS and backend has CAS data, include path mappings.
+    let ca_path_mappings = if req.supports_cas && state.storage.supports_cas() {
+        available
+            .iter()
+            .filter_map(|entry| {
+                let hash = store_path_hash(&entry.store_path)?;
+                let root_bytes = state.storage.get_cas_root(hash).ok()??;
+                let root_node = prost::Message::decode(root_bytes.as_slice()).ok()?;
+                Some(CaPathMapping {
+                    store_path_hash: hash.to_owned(),
+                    root_node: Some(root_node),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    state
+        .metrics
+        .negotiate_paths_available
+        .with_label_values(&[])
+        .observe(available.len() as f64);
+
+    let delta_candidates = delta_candidates(state, &req.have, &available);
+
+    let response = NegotiateResponse {
+        available,
+        unavailable,
+        certificate_chain,
+        certificate_chains,
+        threshold_policy,
+        download_plan: Some(download_plan),
+        total_download_size,
+        total_nar_size,
+        ca_path_mappings,
+    };
+    (response, delta_candidates)
+}
+
 /// Build a topologically-sorted download plan.
 ///
 /// Paths are grouped into batches. Within each batch, paths can be downloaded
 /// in parallel. Batches must be processed in order (dependencies before
 /// dependents).
-fn build_download_plan(entries: &[PathManifestEntry], have: &HashSet<&str>) -> DownloadPlan {
-    // Track which paths have been assigned to a batch.
-    let mut assigned: HashSet<usize> = HashSet::new();
-    // Track which hashes are "resolved" (available for dependents).
-    let mut resolved: HashSet<String> = have.iter().map(|s| (*s).to_owned()).collect();
+///
+/// Level-by-level Kahn's algorithm over the references between entries of
+/// the plan: a path's self-reference and references to paths outside the
+/// plan (which the client already has, or the server doesn't) don't hold it
+/// back. Paths left over by a reference cycle go into one final batch.
+fn build_download_plan(entries: &[PathManifestEntry]) -> DownloadPlan {
+    let hashes: Vec<&str> = entries
+        .iter()
+        .map(|e| store_path_hash(&e.store_path).unwrap_or(""))
+        .collect();
+    let index: HashMap<&str, usize> = hashes.iter().enumerate().map(|(i, h)| (*h, i)).collect();
+
+    // In-plan dependencies of each entry, and the reverse edges.
+    let mut pending = vec![0usize; entries.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
+    for (i, entry) in entries.iter().enumerate() {
+        let deps: HashSet<usize> = entry
+            .references
+            .iter()
+            .filter_map(|r| index.get(store_path_hash(r)?).copied())
+            .filter(|&d| d != i)
+            .collect();
+        pending[i] = deps.len();
+        for d in deps {
+            dependents[d].push(i);
+        }
+    }
 
     let mut batches = Vec::new();
-
-    // Iteratively find paths whose references are all resolved.
-    loop {
-        let mut batch_paths = Vec::new();
-
-        for (i, entry) in entries.iter().enumerate() {
-            if assigned.contains(&i) {
-                continue;
-            }
-
-            // Check if all references are resolved.
-            let all_resolved = entry.references.iter().all(|r| {
-                let ref_hash = r.rsplit('/').next().and_then(|b| b.split('-').next());
-                match ref_hash {
-                    Some(h) => resolved.contains(h),
-                    None => true,
-                }
-            });
-
-            if all_resolved {
-                let hash = entry
-                    .store_path
-                    .rsplit('/')
-                    .next()
-                    .and_then(|b| b.split('-').next())
-                    .unwrap_or("")
-                    .to_owned();
-                batch_paths.push(hash);
-                assigned.insert(i);
-            }
-        }
-
-        if batch_paths.is_empty() {
-            // Remaining paths have circular deps or missing refs — dump them all.
-            for (i, entry) in entries.iter().enumerate() {
-                if !assigned.contains(&i) {
-                    let hash = entry
-                        .store_path
-                        .rsplit('/')
-                        .next()
-                        .and_then(|b| b.split('-').next())
-                        .unwrap_or("")
-                        .to_owned();
-                    batch_paths.push(hash);
+    let mut assigned = vec![false; entries.len()];
+    let mut level: Vec<usize> = (0..entries.len()).filter(|&i| pending[i] == 0).collect();
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        for &i in &level {
+            assigned[i] = true;
+            for &d in &dependents[i] {
+                pending[d] -= 1;
+                if pending[d] == 0 {
+                    next.push(d);
                 }
             }
-            if !batch_paths.is_empty() {
-                batches.push(DownloadBatch {
-                    paths: batch_paths,
-                    priority: batches.len() as u32,
-                });
-            }
-            break;
         }
-
-        // Mark batch paths as resolved for the next iteration.
-        for h in &batch_paths {
-            resolved.insert(h.clone());
-        }
-
         batches.push(DownloadBatch {
-            paths: batch_paths,
+            paths: level.iter().map(|&i| hashes[i].to_owned()).collect(),
             priority: batches.len() as u32,
         });
+        next.sort_unstable();
+        level = next;
+    }
 
-        if assigned.len() == entries.len() {
-            break;
-        }
+    // Remaining paths have circular deps — dump them all.
+    let rest: Vec<String> = (0..entries.len())
+        .filter(|&i| !assigned[i])
+        .map(|i| hashes[i].to_owned())
+        .collect();
+    if !rest.is_empty() {
+        batches.push(DownloadBatch {
+            paths: rest,
+            priority: batches.len() as u32,
+        });
     }
 
     DownloadPlan { batches }
@@ -1002,54 +927,44 @@ struct DeltaResult {
     file_size: u64,
 }
 
-/// Scan available paths for delta transfer opportunities against the client's
-/// `have` set. For each match, compress the new NAR using the old NAR as a zstd
-/// dictionary and store the result in the delta cache.
-///
-/// Delta computations run in parallel on the blocking pool, gated by a
-/// semaphore to cap concurrent memory usage. Cache insertion is serialized
-/// after all tasks complete.
-async fn compute_deltas(
-    state: Arc<crate::AppState>,
+/// An available path the client has an older version of.
+struct DeltaCandidate {
+    idx: usize,
+    base_hash: String,
+    target_hash: String,
+    target_url: String,
+    file_size: u64,
+    store_path: String,
+}
+
+/// Find the available paths that have a matching pname in the client's
+/// `have` set, pass the size gates, and aren't self-deltas. Blocking: looks
+/// up the `have` narinfos.
+fn delta_candidates(
+    state: &AppState,
     have_hashes: &[String],
-    available: &mut [PathManifestEntry],
-    total_download_size: &mut u64,
-) {
-    // Build have_by_pname on the blocking pool to avoid blocking the async
-    // runtime during DB I/O.
-    let state_ref = Arc::clone(&state);
-    let have_hashes_owned: Vec<String> = have_hashes.to_vec();
-    let have_by_pname: HashMap<String, (String, String, u64)> =
-        match tokio::task::spawn_blocking(move || {
-            let mut map: HashMap<String, (String, String, u64)> = HashMap::new();
-            for hash in &have_hashes_owned {
-                if let Ok(Some(ni)) = state_ref.storage.get_narinfo(hash) {
-                    if let Some(pname) = extract_pname(&ni.store_path) {
-                        map.insert(pname, (hash.clone(), ni.store_path.clone(), ni.nar_size));
-                    }
-                }
-            }
-            map
-        })
-        .await
-        {
-            Ok(map) => map,
-            Err(_) => return,
-        };
-
-    if have_by_pname.is_empty() {
-        return;
+    available: &[PathManifestEntry],
+) -> Vec<DeltaCandidate> {
+    if have_hashes.is_empty() || available.is_empty() {
+        return Vec::new();
     }
+    let (found, _) = state
+        .storage
+        .batch_get_narinfo(have_hashes)
+        .unwrap_or_default();
+    let by_hash: HashMap<String, crate::storage::NarInfo> = found.into_iter().collect();
 
-    // Collect candidates: entries that have a matching pname in the have set,
-    // pass size gates, and aren't self-deltas.
-    struct DeltaCandidate {
-        idx: usize,
-        base_hash: String,
-        target_hash: String,
-        target_url: String,
-        file_size: u64,
-        store_path: String,
+    // In `have` order, so a later path with the same pname wins.
+    let mut have_by_pname: HashMap<String, (&str, u64)> = HashMap::new();
+    for hash in have_hashes {
+        if let Some(ni) = by_hash.get(hash) {
+            if let Some(pname) = extract_pname(&ni.store_path) {
+                have_by_pname.insert(pname, (hash.as_str(), ni.nar_size));
+            }
+        }
+    }
+    if have_by_pname.is_empty() {
+        return Vec::new();
     }
 
     let mut candidates = Vec::new();
@@ -1061,39 +976,46 @@ async fn compute_deltas(
             continue;
         };
 
-        let Some((base_hash, _base_store_path, base_nar_size)) = have_by_pname.get(&target_pname)
-        else {
+        let Some(&(base_hash, base_nar_size)) = have_by_pname.get(&target_pname) else {
             continue;
         };
 
-        let target_hash = entry
-            .store_path
-            .rsplit('/')
-            .next()
-            .and_then(|b| b.split('-').next())
-            .unwrap_or("")
-            .to_owned();
+        let target_hash = store_path_hash(&entry.store_path).unwrap_or("").to_owned();
 
         // Don't delta against ourselves.
-        if *base_hash == target_hash {
+        if base_hash == target_hash {
             continue;
         }
 
         // Skip large NARs — gate on both base and target sizes.
-        if entry.nar_size > DELTA_MAX_NAR_SIZE || *base_nar_size > DELTA_MAX_NAR_SIZE {
+        if entry.nar_size > DELTA_MAX_NAR_SIZE || base_nar_size > DELTA_MAX_NAR_SIZE {
             continue;
         }
 
         candidates.push(DeltaCandidate {
             idx,
-            base_hash: base_hash.clone(),
+            base_hash: base_hash.to_owned(),
             target_hash,
             target_url: entry.url.clone(),
             file_size: entry.file_size,
             store_path: entry.store_path.clone(),
         });
     }
+    candidates
+}
 
+/// For each delta candidate, compress the new NAR using the old NAR as a
+/// zstd dictionary and store the result in the delta cache.
+///
+/// Delta computations run in parallel on the blocking pool, gated by a
+/// semaphore to cap concurrent memory usage. Cache insertion is serialized
+/// after all tasks complete.
+async fn compute_deltas(
+    state: Arc<crate::AppState>,
+    candidates: Vec<DeltaCandidate>,
+    available: &mut [PathManifestEntry],
+    total_download_size: &mut u64,
+) {
     if candidates.is_empty() {
         return;
     }
@@ -1210,57 +1132,6 @@ fn compress_with_dict(data: &[u8], dict: &[u8]) -> Option<Vec<u8>> {
     encoder.finish().ok()
 }
 
-/// `Write` adapter that buffers into fixed-size chunks and sends each
-/// completed block through a tokio mpsc sender using `blocking_send`.
-///
-/// Must only be called from a blocking context (e.g., `spawn_blocking`).
-struct TokioChannelWriter {
-    buf: Vec<u8>,
-    chunk_size: usize,
-    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-}
-
-impl TokioChannelWriter {
-    fn new(chunk_size: usize, tx: tokio::sync::mpsc::Sender<Vec<u8>>) -> Self {
-        Self {
-            buf: Vec::with_capacity(chunk_size),
-            chunk_size,
-            tx,
-        }
-    }
-
-    fn flush_final(&mut self) {
-        if !self.buf.is_empty() {
-            let chunk = std::mem::take(&mut self.buf);
-            let _ = self.tx.blocking_send(chunk);
-        }
-    }
-}
-
-impl std::io::Write for TokioChannelWriter {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let mut written = 0;
-        while written < data.len() {
-            let space = self.chunk_size - self.buf.len();
-            let n = space.min(data.len() - written);
-            self.buf.extend_from_slice(&data[written..written + n]);
-            written += n;
-
-            if self.buf.len() >= self.chunk_size {
-                let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(self.chunk_size));
-                self.tx.blocking_send(chunk).map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver dropped")
-                })?;
-            }
-        }
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Send pre-buffered data as gRPC NarChunk messages (used for deltas).
 async fn send_nar_chunks(
     tx: &tokio::sync::mpsc::Sender<Result<NarChunk, Status>>,
@@ -1367,5 +1238,74 @@ mod tests {
         let reconstructed = super::decompress_with_dict(&delta, base).unwrap();
 
         assert_eq!(reconstructed, target.to_vec());
+    }
+
+    /// A manifest entry for `/nix/store/<name>-pkg` referencing `refs`.
+    fn entry(name: &str, refs: &[&str]) -> PathManifestEntry {
+        PathManifestEntry {
+            store_path: format!("/nix/store/{name}-pkg"),
+            references: refs.iter().map(|r| format!("{r}-pkg")).collect(),
+            ..PathManifestEntry::default()
+        }
+    }
+
+    fn batches(plan: &DownloadPlan) -> Vec<Vec<&str>> {
+        for (i, b) in plan.batches.iter().enumerate() {
+            assert_eq!(b.priority, i as u32);
+        }
+        plan.batches
+            .iter()
+            .map(|b| b.paths.iter().map(String::as_str).collect())
+            .collect()
+    }
+
+    #[test]
+    fn download_plan_ignores_self_references() {
+        let plan = build_download_plan(&[entry("a", &["a"]), entry("b", &["a", "b"])]);
+        assert_eq!(batches(&plan), [vec!["a"], vec!["b"]]);
+    }
+
+    #[test]
+    fn download_plan_chain() {
+        // c -> b -> a, listed dependents first.
+        let plan = build_download_plan(&[entry("c", &["b"]), entry("b", &["a"]), entry("a", &[])]);
+        assert_eq!(batches(&plan), [vec!["a"], vec!["b"], vec!["c"]]);
+    }
+
+    #[test]
+    fn download_plan_diamond() {
+        let plan = build_download_plan(&[
+            entry("top", &["left", "right"]),
+            entry("left", &["base"]),
+            entry("right", &["base", "right"]),
+            entry("base", &["base"]),
+        ]);
+        assert_eq!(
+            batches(&plan),
+            [vec!["base"], vec!["left", "right"], vec!["top"]]
+        );
+    }
+
+    #[test]
+    fn download_plan_ignores_references_outside_the_plan() {
+        // `held` is already on the client (or not on the server).
+        let plan = build_download_plan(&[entry("a", &["held"]), entry("b", &["a", "held"])]);
+        assert_eq!(batches(&plan), [vec!["a"], vec!["b"]]);
+    }
+
+    #[test]
+    fn download_plan_cycle_goes_last() {
+        let plan = build_download_plan(&[
+            entry("x", &["y"]),
+            entry("y", &["x"]),
+            entry("z", &["x"]),
+            entry("leaf", &[]),
+        ]);
+        assert_eq!(batches(&plan), [vec!["leaf"], vec!["x", "y", "z"]]);
+    }
+
+    #[test]
+    fn download_plan_empty() {
+        assert!(build_download_plan(&[]).batches.is_empty());
     }
 }

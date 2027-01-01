@@ -1,8 +1,10 @@
 //! NAR decomposition into a CAS Merkle tree.
 //!
 //! Converts a `NarNode` tree into a `CaNode` tree with FastCDC-chunked file
-//! data. This is the same algorithm used by the server's `CastoreBackend`,
-//! factored out so the client can decompose NARs locally for push negotiation.
+//! data, using the same algorithm and chunking parameters as the server's
+//! `CastoreBackend`. The integration tests use it to build `PushNegotiate`
+//! requests; the chunking constants and chunk layout are shared by the
+//! client chunk cache and the server castore.
 //!
 //! Outputs chunk data and CAS metadata without writing to disk — the caller
 //! is responsible for storage.
@@ -15,10 +17,21 @@ use prost::Message;
 
 use crate::nar::NarNode;
 
-/// FastCDC chunking parameters (must match the server).
-const CHUNK_MIN: u32 = 16 * 1024; // 16 KiB
-const CHUNK_AVG: u32 = 64 * 1024; // 64 KiB
-const CHUNK_MAX: u32 = 256 * 1024; // 256 KiB
+/// FastCDC chunking parameters, shared by the client and the server so both
+/// produce the same chunk digests.
+pub const CHUNK_MIN: u32 = 16 * 1024; // 16 KiB
+pub const CHUNK_AVG: u32 = 64 * 1024; // 64 KiB
+pub const CHUNK_MAX: u32 = 256 * 1024; // 256 KiB
+
+/// Relative on-disk path of a loose chunk file: `chunks/<hex[..4]>/<hex>.chunk`.
+///
+/// The client chunk cache and the server castore share this layout.
+pub fn chunk_rel_path(hex: &str) -> std::path::PathBuf {
+    let prefix = &hex[..4.min(hex.len())];
+    std::path::Path::new("chunks")
+        .join(prefix)
+        .join(format!("{hex}.chunk"))
+}
 
 /// A chunk produced during decomposition: its blake3 digest and raw data.
 pub struct Chunk {
@@ -100,13 +113,11 @@ fn decompose_node(
 
             if !chunk_metas.is_empty() {
                 file_chunk_mappings.push(FileChunkMapping {
-                    file_digest: Some(B3Digest {
-                        digest: file_digest.to_vec(),
-                    }),
+                    file_digest: Some(B3Digest::from(file_digest)),
                     chunks: chunk_metas
                         .iter()
                         .map(|(d, s)| ChunkMeta {
-                            digest: Some(B3Digest { digest: d.to_vec() }),
+                            digest: Some(B3Digest::from(d)),
                             size: *s,
                         })
                         .collect(),
@@ -116,9 +127,7 @@ fn decompose_node(
             CaNode {
                 node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::File(
                     CaFileNode {
-                        digest: Some(B3Digest {
-                            digest: file_digest.to_vec(),
-                        }),
+                        digest: Some(B3Digest::from(file_digest)),
                         size: total_size,
                         executable: *executable,
                     },
@@ -156,9 +165,7 @@ fn decompose_node(
             CaNode {
                 node: Some(ekapkgs_protocol::ekapkgs::v1::ca_node::Node::Directory(
                     CaDirectoryNode {
-                        digest: Some(B3Digest {
-                            digest: dir_digest.to_vec(),
-                        }),
+                        digest: Some(B3Digest::from(dir_digest)),
                         size: dir_size,
                     },
                 )),

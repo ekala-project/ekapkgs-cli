@@ -255,7 +255,7 @@ mod tests {
         };
 
         let roots = vec![TrustedRoot {
-            name: "test-ca".to_string(),
+            name: "test-ca".to_owned(),
             public_key: ca_public,
         }];
 
@@ -275,7 +275,7 @@ mod tests {
             intermediates: Vec::new(),
         };
         let roots = vec![TrustedRoot {
-            name: "ca".to_string(),
+            name: "ca".to_owned(),
             public_key: ca_public,
         }];
 
@@ -294,7 +294,7 @@ mod tests {
             intermediates: Vec::new(),
         };
         let roots = vec![TrustedRoot {
-            name: "ca".to_string(),
+            name: "ca".to_owned(),
             public_key: ca_public,
         }];
 
@@ -315,7 +315,7 @@ mod tests {
         };
         // Root has a different name.
         let roots = vec![TrustedRoot {
-            name: "other-ca".to_string(),
+            name: "other-ca".to_owned(),
             public_key: other_public,
         }];
 
@@ -336,7 +336,7 @@ mod tests {
             intermediates: Vec::new(),
         };
         let roots = vec![TrustedRoot {
-            name: "ca".to_string(),
+            name: "ca".to_owned(),
             public_key: wrong_public,
         }];
 
@@ -358,7 +358,7 @@ mod tests {
             intermediates: Vec::new(),
         };
         let roots = vec![TrustedRoot {
-            name: "ca".to_string(),
+            name: "ca".to_owned(),
             public_key: ca_public,
         }];
 
@@ -368,7 +368,7 @@ mod tests {
         let fingerprint = "1;/nix/store/abc-hello;sha256:deadbeef;12345;";
         let sig = cert_secret.sign(fingerprint.as_bytes());
         let cert_sig = crate::ekapkgs::v1::CertSignature {
-            cert_name: "cert".to_string(),
+            cert_name: "cert".to_owned(),
             signature: sig.to_bytes().to_vec(),
         };
 
@@ -387,7 +387,7 @@ mod tests {
             intermediates: Vec::new(),
         };
         let roots = vec![TrustedRoot {
-            name: "ca".to_string(),
+            name: "ca".to_owned(),
             public_key: ca_public,
         }];
 
@@ -396,7 +396,7 @@ mod tests {
         let fingerprint = "1;/nix/store/abc-hello;sha256:deadbeef;12345;";
         let sig = cert_secret.sign(fingerprint.as_bytes());
         let cert_sig = crate::ekapkgs::v1::CertSignature {
-            cert_name: "cert".to_string(),
+            cert_name: "cert".to_owned(),
             signature: sig.to_bytes().to_vec(),
         };
 
@@ -409,7 +409,7 @@ mod tests {
     fn threshold_2_of_3() {
         let (ca_secret, ca_public) = generate_keypair();
         let roots = vec![TrustedRoot {
-            name: "ca".to_string(),
+            name: "ca".to_owned(),
             public_key: ca_public,
         }];
 
@@ -467,7 +467,7 @@ mod tests {
     fn threshold_rejects_duplicate_sigs() {
         let (ca_secret, ca_public) = generate_keypair();
         let roots = vec![TrustedRoot {
-            name: "ca".to_string(),
+            name: "ca".to_owned(),
             public_key: ca_public,
         }];
 
@@ -480,11 +480,11 @@ mod tests {
         // Two copies of the same sig should count as 1.
         let sigs = vec![
             CertSignature {
-                cert_name: "signer-0".to_string(),
+                cert_name: "signer-0".to_owned(),
                 signature: sig.to_bytes().to_vec(),
             },
             CertSignature {
-                cert_name: "signer-0".to_string(),
+                cert_name: "signer-0".to_owned(),
                 signature: sig.to_bytes().to_vec(),
             },
         ];

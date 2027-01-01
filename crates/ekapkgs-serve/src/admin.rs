@@ -1,0 +1,171 @@
+//! Offline admin subcommands: `generate-ca`, `issue-cert` and `token`.
+
+use crate::{TokenCommand, tokens};
+
+pub(crate) fn cmd_generate_ca(name: &str, output: &std::path::Path) -> color_eyre::Result<()> {
+    use data_encoding::BASE64;
+    use ekapkgs_protocol::signing::generate_keypair;
+
+    let (secret, public) = generate_keypair();
+
+    let secret_path = output.join(format!("{name}.sec"));
+    let public_path = output.join(format!("{name}.pub"));
+
+    let secret_b64 = BASE64.encode(secret.as_bytes());
+    let public_b64 = BASE64.encode(public.as_bytes());
+
+    tokens::write_secret_file(&secret_path, format!("{name}:{secret_b64}\n").as_bytes())?;
+    std::fs::write(&public_path, format!("{name}:{public_b64}\n"))?;
+
+    tracing::info!("CA keypair generated:");
+    tracing::info!("  Secret: {}", secret_path.display());
+    tracing::info!("  Public: {}", public_path.display());
+    tracing::info!("  Trust root: {name}:{public_b64}");
+
+    Ok(())
+}
+
+pub(crate) fn cmd_issue_cert(
+    name: &str,
+    ca_key_path: &std::path::Path,
+    ca_name: &str,
+    days: u64,
+    output: &std::path::Path,
+) -> color_eyre::Result<()> {
+    use data_encoding::BASE64;
+    use ed25519_dalek::SigningKey;
+    use ekapkgs_protocol::signing::{generate_keypair, issue_certificate};
+
+    // Load CA secret key.
+    let ca_key_contents = std::fs::read_to_string(ca_key_path)?.trim().to_owned();
+    let (_ca_key_name, ca_key_b64) = ca_key_contents
+        .split_once(':')
+        .ok_or_else(|| color_eyre::eyre::eyre!("invalid CA key format"))?;
+    let ca_key_bytes = BASE64.decode(ca_key_b64.as_bytes())?;
+    let ca_secret: [u8; 32] = ca_key_bytes[..32].try_into()?;
+    let ca_signing_key = SigningKey::from_bytes(&ca_secret);
+
+    // Generate a new signing keypair for the certificate.
+    let (cert_secret, cert_public) = generate_keypair();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let not_after = now + days * 86400;
+
+    let cert = issue_certificate(&ca_signing_key, ca_name, name, &cert_public, now, not_after);
+
+    // Write certificate as JSON.
+    let cert_path = output.join(format!("{name}.cert.json"));
+    let cert_json = serde_json::to_string_pretty(&CertFile {
+        name: cert.name.clone(),
+        public_key: BASE64.encode(&cert.public_key),
+        not_before: cert.not_before,
+        not_after: cert.not_after,
+        issuer: cert.issuer.clone(),
+        issuer_signature: BASE64.encode(&cert.issuer_signature),
+    })?;
+    std::fs::write(&cert_path, &cert_json)?;
+
+    // Write the signing secret key with restrictive permissions.
+    let key_path = output.join(format!("{name}.key"));
+    let key_b64 = BASE64.encode(cert_secret.as_bytes());
+    tokens::write_secret_file(&key_path, format!("{name}:{key_b64}\n").as_bytes())?;
+
+    tracing::info!("Signing certificate issued:");
+    tracing::info!("  Certificate: {}", cert_path.display());
+    tracing::info!("  Private key: {}", key_path.display());
+    tracing::info!("  Valid for: {days} days");
+
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CertFile {
+    name: String,
+    public_key: String,
+    not_before: u64,
+    not_after: u64,
+    issuer: String,
+    issuer_signature: String,
+}
+
+pub(crate) fn cmd_token(
+    command: TokenCommand,
+    config_path: Option<&std::path::Path>,
+) -> color_eyre::Result<()> {
+    let store_path = tokens::default_store_path(config_path);
+
+    match command {
+        TokenCommand::Create { name, read_only } => {
+            let mut store = tokens::TokenStore::load(&store_path)?;
+
+            let permissions = tokens::Permissions {
+                read: true,
+                write: !read_only,
+            };
+
+            let token_value = store.create(&name, permissions)?;
+            store.save(&store_path)?;
+
+            // Print the token — this is the only time it's shown in full.
+            println!("{token_value}");
+            tracing::info!(
+                "Token '{name}' created ({})",
+                if read_only { "read-only" } else { "read+write" }
+            );
+
+            Ok(())
+        },
+
+        TokenCommand::List => {
+            let store = tokens::TokenStore::load(&store_path)?;
+
+            if store.tokens.is_empty() {
+                tracing::info!("No tokens configured");
+                return Ok(());
+            }
+
+            for token in &store.tokens {
+                let perms = if token.permissions.write {
+                    "read+write"
+                } else {
+                    "read-only"
+                };
+                let preview = &token.token[..std::cmp::min(12, token.token.len())];
+                tracing::info!(
+                    "{} — {perms} — {preview}... — created {}",
+                    token.name,
+                    format_timestamp(token.created_at),
+                );
+            }
+
+            Ok(())
+        },
+
+        TokenCommand::Revoke { name } => {
+            let mut store = tokens::TokenStore::load(&store_path)?;
+
+            if store.revoke(&name) {
+                store.save(&store_path)?;
+                tracing::info!("Token '{name}' revoked");
+            } else {
+                tracing::warn!("No token named '{name}' found");
+            }
+
+            Ok(())
+        },
+    }
+}
+
+fn format_timestamp(unix: u64) -> String {
+    // Simple ISO-ish date without pulling in chrono.
+    let secs_per_day = 86400u64;
+    let days_since_epoch = unix / secs_per_day;
+    // Approximate — good enough for display.
+    let year = 1970 + days_since_epoch / 365;
+    let remaining = days_since_epoch % 365;
+    let month = remaining / 30 + 1;
+    let day = remaining % 30 + 1;
+    format!("{year}-{month:02}-{day:02}")
+}

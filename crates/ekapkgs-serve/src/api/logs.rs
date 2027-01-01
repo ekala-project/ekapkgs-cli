@@ -6,6 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+use super::{accepts_encoding, not_found};
 use crate::AppState;
 
 /// GET /log/{drv} — serve build logs from `/var/log/nix/drvs/`.
@@ -111,64 +112,4 @@ pub async fn get_log(
     }
 
     not_found()
-}
-
-/// Check if an Accept-Encoding header value includes a specific encoding.
-/// Respects q=0 as explicit opt-out.
-fn accepts_encoding(header: &str, encoding: &str) -> bool {
-    for part in header.split(',') {
-        let part = part.trim();
-        let (name, params) = part.split_once(';').unwrap_or((part, ""));
-        if name.trim().eq_ignore_ascii_case(encoding) {
-            // Check for q=0 (explicit rejection).
-            let params = params.trim();
-            if let Some(q_str) = params
-                .strip_prefix("q=")
-                .or_else(|| params.strip_prefix("Q="))
-            {
-                if q_str.trim() == "0" || q_str.trim() == "0.0" || q_str.trim() == "0.00" {
-                    return false;
-                }
-            }
-            return true;
-        }
-    }
-    false
-}
-
-fn not_found() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-        ],
-        "not found",
-    )
-        .into_response()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_accepts_encoding_simple() {
-        assert!(accepts_encoding("gzip, bzip2, zstd", "bzip2"));
-        assert!(accepts_encoding("bzip2", "bzip2"));
-        assert!(!accepts_encoding("gzip, zstd", "bzip2"));
-    }
-
-    #[test]
-    fn test_accepts_encoding_q_zero() {
-        assert!(!accepts_encoding("bzip2;q=0", "bzip2"));
-        assert!(!accepts_encoding("bzip2; q=0", "bzip2"));
-        assert!(!accepts_encoding("bzip2;Q=0", "bzip2"));
-    }
-
-    #[test]
-    fn test_accepts_encoding_q_nonzero() {
-        assert!(accepts_encoding("bzip2;q=0.5", "bzip2"));
-        assert!(accepts_encoding("bzip2; q=1", "bzip2"));
-    }
 }

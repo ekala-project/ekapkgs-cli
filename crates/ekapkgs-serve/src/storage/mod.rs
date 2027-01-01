@@ -106,9 +106,16 @@ impl NarInfo {
 
     /// Extract the hash portion of the store path.
     pub fn store_path_hash(&self) -> Option<&str> {
-        let basename = self.store_path.rsplit('/').next()?;
-        basename.split('-').next()
+        ekapkgs_nix::store::store_path_hash(&self.store_path)
     }
+}
+
+/// The hash part of a NAR file path: `nar/<hash>.nar[.<ext>]` -> `<hash>`.
+///
+/// Also accepts a bare file name.
+pub fn nar_file_hash(file_path: &str) -> &str {
+    let filename = file_path.rsplit('/').next().unwrap_or(file_path);
+    filename.split('.').next().unwrap_or(filename)
 }
 
 /// Return type for batch narinfo queries: `(available, unavailable)`.
@@ -116,25 +123,16 @@ impl NarInfo {
 pub trait StorageBackend: Send + Sync {
     /// Downcast to a concrete type for backend-specific operations.
     fn as_any(&self) -> &dyn std::any::Any;
+
+    /// Backend name as reported in cache status and history:
+    /// `castore`, `nix-store` or `filesystem`.
+    fn kind(&self) -> &'static str;
+
     /// Check if a narinfo exists for the given store path hash.
     fn has_narinfo(&self, hash: &str) -> color_eyre::Result<bool>;
 
     /// Get narinfo for a store path hash.
     fn get_narinfo(&self, hash: &str) -> color_eyre::Result<Option<NarInfo>>;
-
-    /// Get the raw narinfo text for a store path hash (for serving).
-    fn get_narinfo_text(&self, hash: &str) -> color_eyre::Result<Option<String>>;
-
-    /// Batch check: which of these hashes have narinfos?
-    fn query_available(&self, hashes: &[&str]) -> color_eyre::Result<Vec<String>> {
-        let mut available = Vec::new();
-        for hash in hashes {
-            if self.has_narinfo(hash)? {
-                available.push((*hash).to_owned());
-            }
-        }
-        Ok(available)
-    }
 
     /// Batch fetch narinfos for multiple hashes at once.
     ///
@@ -165,9 +163,7 @@ pub trait StorageBackend: Send + Sync {
     /// Used for existence probes before streaming. Default implementation
     /// falls back to `has_narinfo` for the path hash extracted from the URL.
     fn has_nar(&self, file_path: &str) -> color_eyre::Result<bool> {
-        let filename = file_path.rsplit('/').next().unwrap_or(file_path);
-        let hash = filename.split('.').next().unwrap_or(filename);
-        self.has_narinfo(hash)
+        self.has_narinfo(nar_file_hash(file_path))
     }
 
     /// Write a NAR to the given writer, streaming where possible.
@@ -191,13 +187,14 @@ pub trait StorageBackend: Send + Sync {
     /// Stream a NAR into a channel as fixed-size byte chunks.
     ///
     /// Sends `Vec<u8>` chunks through the provided sender. Returns `false`
-    /// if the NAR was not found. The default implementation calls
-    /// `write_nar_to` with a `ChannelWriter` adapter.
+    /// if the NAR was not found. Must be called from a blocking context. The
+    /// default implementation calls `write_nar_to` with a `ChannelWriter`
+    /// adapter.
     fn stream_nar_chunks(
         &self,
         file_path: &str,
         chunk_size: usize,
-        tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
+        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> color_eyre::Result<bool> {
         let mut writer = ChannelWriter::new(chunk_size, tx.clone());
         let found = self.write_nar_to(file_path, &mut writer)?;
@@ -262,17 +259,20 @@ pub trait StorageBackend: Send + Sync {
 }
 
 /// `Write` adapter that buffers into `chunk_size` blocks and sends each
-/// completed block through a synchronous channel. Used by
-/// `stream_nar_chunks` to shuttle NAR data from a blocking writer thread
-/// to an async consumer without materializing the entire NAR.
+/// completed block through a tokio channel with `blocking_send`. Shuttles
+/// data from a blocking writer thread to an async consumer (an HTTP body or
+/// a gRPC stream) without materializing all of it.
+///
+/// Must only be used from a blocking context (e.g. `spawn_blocking`).
+/// `flush` does not send a partial block; call `flush_final` when done.
 pub struct ChannelWriter {
     buf: Vec<u8>,
     chunk_size: usize,
-    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
 }
 
 impl ChannelWriter {
-    pub fn new(chunk_size: usize, tx: std::sync::mpsc::SyncSender<Vec<u8>>) -> Self {
+    pub fn new(chunk_size: usize, tx: tokio::sync::mpsc::Sender<Vec<u8>>) -> Self {
         Self {
             buf: Vec::with_capacity(chunk_size),
             chunk_size,
@@ -280,13 +280,17 @@ impl ChannelWriter {
         }
     }
 
-    /// Flush any remaining buffered data as a final (possibly short) chunk.
+    fn send(&self, chunk: Vec<u8>) -> std::io::Result<()> {
+        self.tx
+            .blocking_send(chunk)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver dropped"))
+    }
+
+    /// Send any remaining buffered data as a final (possibly short) chunk.
     pub fn flush_final(&mut self) -> std::io::Result<()> {
         if !self.buf.is_empty() {
             let chunk = std::mem::take(&mut self.buf);
-            self.tx.send(chunk).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver dropped")
-            })?;
+            self.send(chunk)?;
         }
         Ok(())
     }
@@ -303,9 +307,7 @@ impl std::io::Write for ChannelWriter {
 
             if self.buf.len() >= self.chunk_size {
                 let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(self.chunk_size));
-                self.tx.send(chunk).map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver dropped")
-                })?;
+                self.send(chunk)?;
             }
         }
         Ok(written)
@@ -348,6 +350,14 @@ CA: text:sha256:cafebabe
         assert_eq!(ni.deriver.as_deref(), Some("qqq111-hello-2.12.1.drv"));
         assert_eq!(ni.signatures, vec!["cache.example.org-1:base64sig=="]);
         assert_eq!(ni.ca.as_deref(), Some("text:sha256:cafebabe"));
+    }
+
+    #[test]
+    fn nar_file_hash_strips_dir_and_extensions() {
+        assert_eq!(nar_file_hash("nar/abc.nar"), "abc");
+        assert_eq!(nar_file_hash("nar/abc.nar.zst"), "abc");
+        assert_eq!(nar_file_hash("abc.nar.xz"), "abc");
+        assert_eq!(nar_file_hash("abc"), "abc");
     }
 
     #[test]

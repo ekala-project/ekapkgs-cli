@@ -3,10 +3,14 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
 use serde::Deserialize;
+use tokio_stream::wrappers::ReceiverStream;
 
+use super::{html_escape, internal_error, is_valid_nar_filename, not_found};
 use crate::AppState;
-use crate::storage::ChannelWriter;
+use crate::storage::castore::CastoreBackend;
+use crate::storage::{ChannelWriter, nar_file_hash};
 
 /// GET /health
 pub async fn health() -> impl IntoResponse {
@@ -126,51 +130,40 @@ pub async fn nix_cache_info(State(state): State<Arc<AppState>>) -> impl IntoResp
 
 /// GET /ekapkgs-cache-info — plain-text cache status including storage stats and dedup info.
 pub async fn ekapkgs_cache_info(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    use crate::gc::format_bytes;
+    use ekapkgs_ui::format::format_bytes;
 
-    let storage = &state.storage;
-    let mut lines = Vec::new();
+    let mut lines = vec![format!("Backend: {}", state.storage.kind())];
 
-    if storage.supports_cas() {
-        lines.push("Backend: castore".to_owned());
-        if let Some(cas) = storage
-            .as_any()
-            .downcast_ref::<crate::storage::castore::CastoreBackend>()
-        {
-            let s = cas.cache_stats();
+    // Refreshing the stats scans the database; keep it off the async workers.
+    let st = Arc::clone(&state);
+    let stats = tokio::task::spawn_blocking(move || st.castore().map(CastoreBackend::cache_stats))
+        .await
+        .ok()
+        .flatten();
+    if let Some(s) = stats {
+        lines.push(format!("StorePaths: {}", s.paths));
+        lines.push(format!("TotalNarSize: {}", format_bytes(s.nar_size)));
+        lines.push(format!("Chunks: {}", s.chunks));
+        lines.push(format!("ChunkBytes: {}", format_bytes(s.chunk_bytes)));
+        lines.push(format!("UniqueFiles: {}", s.unique_files));
+        lines.push(format!("FileChunkRefs: {}", s.file_chunk_refs));
+        lines.push(format!("DiskBytes: {}", format_bytes(s.disk_bytes)));
+        lines.push(format!("InlineChunks: {}", s.inline_chunks));
+        lines.push(format!("CompressedChunks: {}", s.compressed_chunks));
 
-            lines.push(format!("StorePaths: {}", s.paths));
-            lines.push(format!("TotalNarSize: {}", format_bytes(s.nar_size)));
-            lines.push(format!("Chunks: {}", s.chunks));
-            lines.push(format!("ChunkBytes: {}", format_bytes(s.chunk_bytes)));
-            lines.push(format!("UniqueFiles: {}", s.unique_files));
-            lines.push(format!("FileChunkRefs: {}", s.file_chunk_refs));
-            lines.push(format!("DiskBytes: {}", format_bytes(s.disk_bytes)));
-            lines.push(format!("InlineChunks: {}", s.inline_chunks));
-            lines.push(format!("CompressedChunks: {}", s.compressed_chunks));
-
-            if s.nar_size > 0 {
-                let saved = s.nar_size.saturating_sub(s.chunk_bytes);
-                let ratio = (saved as f64 / s.nar_size as f64) * 100.0;
-                lines.push(format!("DedupSaved: {} ({ratio:.1}%)", format_bytes(saved)));
-            }
-            if s.chunk_bytes > 0 && s.disk_bytes < s.chunk_bytes {
-                let saved = s.chunk_bytes - s.disk_bytes;
-                let ratio = (saved as f64 / s.chunk_bytes as f64) * 100.0;
-                lines.push(format!(
-                    "CompressionSaved: {} ({ratio:.1}%)",
-                    format_bytes(saved)
-                ));
-            }
+        if s.nar_size > 0 {
+            let saved = s.nar_size.saturating_sub(s.chunk_bytes);
+            let ratio = (saved as f64 / s.nar_size as f64) * 100.0;
+            lines.push(format!("DedupSaved: {} ({ratio:.1}%)", format_bytes(saved)));
         }
-    } else if storage
-        .as_any()
-        .downcast_ref::<crate::storage::nix_store::NixStoreBackend>()
-        .is_some()
-    {
-        lines.push("Backend: nix-store".to_owned());
-    } else {
-        lines.push("Backend: filesystem".to_owned());
+        if s.chunk_bytes > 0 && s.disk_bytes < s.chunk_bytes {
+            let saved = s.chunk_bytes - s.disk_bytes;
+            let ratio = (saved as f64 / s.chunk_bytes as f64) * 100.0;
+            lines.push(format!(
+                "CompressionSaved: {} ({ratio:.1}%)",
+                format_bytes(saved)
+            ));
+        }
     }
 
     let metrics = &state.metrics;
@@ -250,22 +243,6 @@ fn render_template(template: &str, vars: &std::collections::HashMap<&str, &str>)
     result
 }
 
-/// HTML-escape a string to prevent XSS.
-fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 const ROOT_TEMPLATE_WITH_KEY: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -303,37 +280,11 @@ pub(crate) fn is_valid_store_hash(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| NIX_BASE32.contains(&b))
 }
 
-/// Loose hash validation for non-store-path contexts (NAR filenames, etc.).
-fn is_valid_nix_hash(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-}
-
 /// Query parameters for narinfo endpoint.
 #[derive(Deserialize)]
 pub struct NarInfoQuery {
     /// When present (any value), return JSON v3 format.
     json: Option<String>,
-}
-
-/// Validate that a NAR filename is safe: `{hash}.nar` or `{hash}.nar.{compression}`.
-fn is_valid_nar_filename(s: &str) -> bool {
-    if s.contains('/') || s.contains('\\') || s.contains("..") {
-        return false;
-    }
-
-    let hash = if let Some(h) = s.strip_suffix(".nar.xz") {
-        h
-    } else if let Some(h) = s.strip_suffix(".nar.zst") {
-        h
-    } else if let Some(h) = s.strip_suffix(".nar") {
-        h
-    } else {
-        return false;
-    };
-
-    is_valid_nix_hash(hash)
 }
 
 /// GET /{hash}.narinfo or GET /{hash}.ls
@@ -356,7 +307,7 @@ pub async fn get_narinfo(
         .unwrap_or(&hash_narinfo);
 
     if !is_valid_store_hash(hash) {
-        return not_found_response();
+        return not_found();
     }
 
     state
@@ -368,9 +319,7 @@ pub async fn get_narinfo(
     // Fast path: serve from narinfo text cache (skips DB + signing).
     if query.json.is_none() {
         if let Some(cached_text) = state.narinfo_cache.get(hash) {
-            if let Some(ref tracker) = state.gc_tracker {
-                tracker.record_access(hash);
-            }
+            state.record_access(hash);
             state
                 .metrics
                 .narinfo_requests_total
@@ -421,18 +370,13 @@ pub async fn get_narinfo(
                 .narinfo_requests_total
                 .with_label_values(&["miss"])
                 .inc();
-            return not_found_response();
+            return not_found();
         },
-        Err(e) => {
-            tracing::error!("narinfo lookup failed: {e}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
-        },
+        Err(e) => return internal_error("narinfo lookup failed", e),
     };
 
     // Record access for GC tracking.
-    if let Some(ref tracker) = state.gc_tracker {
-        tracker.record_access(hash);
-    }
+    state.record_access(hash);
 
     state
         .metrics
@@ -521,19 +465,6 @@ fn narinfo_to_json(ni: &crate::storage::NarInfo, store_dir: &str) -> String {
     serde_json::to_string_pretty(&json).unwrap_or_default()
 }
 
-/// Standard 404 response with proper error headers.
-fn not_found_response() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-        ],
-        "not found",
-    )
-        .into_response()
-}
-
 /// GET /nar/{file}
 ///
 /// Streams NAR data directly from storage to the client. Only one chunk's
@@ -546,7 +477,7 @@ pub async fn get_nar(
     Path(file): Path<String>,
 ) -> Response {
     if !is_valid_nar_filename(&file) {
-        return not_found_response();
+        return not_found();
     }
 
     let content_type = if file.ends_with(".zst") {
@@ -570,10 +501,10 @@ pub async fn get_nar(
     .await
     .unwrap_or(false);
     if !nar_exists {
-        return not_found_response();
+        return not_found();
     }
 
-    let hash = file.split('.').next().unwrap_or(&file);
+    let hash = nar_file_hash(&file);
 
     // Acquire a NAR semaphore permit to bound concurrent memory usage.
     let Ok(permit) = state.nar_semaphore.clone().acquire_owned().await else {
@@ -587,11 +518,7 @@ pub async fn get_nar(
     // Stream the NAR through a channel so only one file's worth of data is
     // in memory at a time. The blocking thread writes into a ChannelWriter;
     // we receive fixed-size chunks and forward them as a streaming body.
-    //
-    // Buffer up to 4 chunks (~256 KiB) to keep the writer from stalling
-    // while the async side drains to the network.
-    const STREAM_CHUNK_SIZE: usize = 64 * 1024;
-    let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    let (chunk_tx, chunk_rx) = nar_channel();
 
     let storage_state = Arc::clone(&state);
     let file_clone = file.clone();
@@ -611,9 +538,7 @@ pub async fn get_nar(
     });
 
     // Record access for GC tracking.
-    if let Some(ref tracker) = state.gc_tracker {
-        tracker.record_access(hash);
-    }
+    state.record_access(hash);
 
     state.metrics.nar_downloads_total.inc();
 
@@ -628,21 +553,22 @@ pub async fn get_nar(
         .into_response()
 }
 
-/// Turn the receiving end of a `ChannelWriter` into a streaming body.
-fn channel_body(chunk_rx: std::sync::mpsc::Receiver<Vec<u8>>) -> axum::body::Body {
-    let stream = futures::stream::unfold(chunk_rx, |rx| async move {
-        // Yield to the runtime so the blocking writer can make progress.
-        let result = tokio::task::spawn_blocking(move || match rx.recv() {
-            Ok(chunk) => Some((chunk, rx)),
-            Err(_) => None, // channel closed
-        })
-        .await
-        .ok()
-        .flatten();
+/// Size of the chunks a NAR is streamed to the client in.
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
-        result.map(|(chunk, rx)| (Ok::<_, std::io::Error>(chunk), rx))
-    });
-    axum::body::Body::from_stream(stream)
+/// Channel from a blocking NAR writer (`ChannelWriter`) to a response body.
+/// Buffers up to 4 chunks (~256 KiB) to keep the writer from stalling while
+/// the async side drains to the network.
+fn nar_channel() -> (
+    tokio::sync::mpsc::Sender<Vec<u8>>,
+    tokio::sync::mpsc::Receiver<Vec<u8>>,
+) {
+    tokio::sync::mpsc::channel(4)
+}
+
+/// Turn the receiving end of a `ChannelWriter` into a streaming body.
+fn channel_body(chunk_rx: tokio::sync::mpsc::Receiver<Vec<u8>>) -> axum::body::Body {
+    axum::body::Body::from_stream(ReceiverStream::new(chunk_rx).map(Ok::<_, std::io::Error>))
 }
 
 /// `Write` adapter that drops the first `skip` bytes, passes the next
@@ -683,7 +609,7 @@ async fn get_nar_range(
     content_type: &str,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response {
-    let hash = file.split('.').next().unwrap_or(&file).to_owned();
+    let hash = nar_file_hash(&file).to_owned();
     let st = Arc::clone(&state);
     let lookup_hash = hash.clone();
     let narinfo = tokio::task::spawn_blocking(move || st.storage.get_narinfo(&lookup_hash))
@@ -703,8 +629,7 @@ async fn get_nar_range(
         return get_nar_buffered(state, headers, file, nar_path, content_type, permit).await;
     };
 
-    const STREAM_CHUNK_SIZE: usize = 64 * 1024;
-    let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    let (chunk_tx, chunk_rx) = nar_channel();
     let st = Arc::clone(&state);
     let file_clone = file.clone();
     tokio::task::spawn_blocking(move || {
@@ -725,9 +650,7 @@ async fn get_nar_range(
         let _ = writer.inner.flush_final();
     });
 
-    if let Some(ref tracker) = state.gc_tracker {
-        tracker.record_access(&hash);
-    }
+    state.record_access(&hash);
     state.metrics.nar_downloads_total.inc();
     state
         .metrics
@@ -767,10 +690,7 @@ async fn get_nar_buffered(
         Ok(Some(data)) => {
             state.metrics.nar_downloads_total.inc();
 
-            if let Some(ref tracker) = state.gc_tracker {
-                let hash = file.split('.').next().unwrap_or(&file);
-                tracker.record_access(hash);
-            }
+            state.record_access(nar_file_hash(&file));
 
             let total_len = data.len();
 
@@ -819,11 +739,8 @@ async fn get_nar_buffered(
                     .into_response()
             }
         },
-        Ok(None) => not_found_response(),
-        Err(e) => {
-            tracing::error!("NAR fetch failed: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
-        },
+        Ok(None) => not_found(),
+        Err(e) => internal_error("NAR fetch failed", e),
     }
 }
 

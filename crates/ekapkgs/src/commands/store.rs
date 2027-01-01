@@ -1,4 +1,4 @@
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use ekapkgs_nix::NixCommand;
 
@@ -34,20 +34,9 @@ fn cmd_gc(older_than: Option<&str>, dry_run: bool) -> color_eyre::Result<()> {
         cmd.arg("--dry-run");
     }
 
-    let status = cmd
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|e| color_eyre::eyre::eyre!("failed to run nix-collect-garbage: {e}"))?;
-
-    if !status.success() {
-        return Err(color_eyre::eyre::eyre!(
-            "nix-collect-garbage failed (exit {})",
-            status.code().unwrap_or(1)
-        ));
-    }
-
-    Ok(())
+    crate::process::run_checked(&mut cmd, "failed to run nix-collect-garbage", |code| {
+        format!("nix-collect-garbage failed (exit {code})")
+    })
 }
 
 fn cmd_optimize() -> color_eyre::Result<()> {

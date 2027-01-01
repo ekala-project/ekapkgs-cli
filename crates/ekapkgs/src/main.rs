@@ -6,16 +6,22 @@ mod cli;
 mod commands;
 mod completions;
 mod config;
+mod dirs;
 mod download;
+mod env_manifest;
+mod index_cache;
+mod manifest;
 mod manifest_entry;
 mod negotiate;
 mod package_validate;
 mod prefetch;
+mod process;
 pub mod service_schema;
 pub mod service_templates;
 mod soname_index;
 mod store_path_index;
 mod symlink_dir;
+mod systemd_user;
 
 use clap::{CommandFactory, Parser};
 

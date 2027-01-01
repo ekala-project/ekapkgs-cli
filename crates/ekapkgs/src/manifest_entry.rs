@@ -47,6 +47,12 @@ impl ValidEntry<'_> {
             tokio::fs::create_dir_all(parent).await?;
         }
         tokio::fs::write(&nar_path, nar_data).await?;
+        self.stage_narinfo(staging_dir).await
+    }
+
+    /// Write only the narinfo, for a NAR already written to
+    /// [`nar_path`](Self::nar_path).
+    pub async fn stage_narinfo(&self, staging_dir: &Path) -> color_eyre::Result<()> {
         tokio::fs::write(
             self.narinfo_path(staging_dir),
             crate::download::build_narinfo_text(self.entry),

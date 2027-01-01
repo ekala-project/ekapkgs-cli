@@ -6,7 +6,7 @@
 //! as a child process.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use color_eyre::eyre::{WrapErr, eyre};
 pub(super) use ekaos_switch::Action;
@@ -120,7 +120,7 @@ pub(super) fn apply(req: &Request<'_>) -> color_eyre::Result<()> {
     result
 }
 
-const CURRENT_SYSTEM: &str = "/run/current-system";
+pub(super) const CURRENT_SYSTEM: &str = "/run/current-system";
 
 /// The state an activation started from.
 struct Before {
@@ -144,8 +144,8 @@ fn rollback_target(action: Action, before: &Before) -> Option<&Path> {
 
 /// The number of the generation `profile` is at, if it is at one.
 fn profile_generation(profile: &str) -> Option<u64> {
-    let generations = super::discover_generations(profile).ok()?;
-    super::current_generation(profile, &generations)
+    let generations = super::generations::discover_generations(profile).ok()?;
+    super::generations::current_generation(profile, &generations)
 }
 
 /// How to put the profile back after a failed activation.
@@ -282,19 +282,9 @@ fn run_legacy(toplevel: &Path, action: Action, install_bootloader: bool) -> colo
     if install_bootloader {
         cmd.env("NIXOS_INSTALL_BOOTLOADER", "1");
     }
-    let status = cmd
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .wrap_err("running switch-to-configuration")?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(eyre!(
-            "Activation failed (exit {})",
-            status.code().unwrap_or(1)
-        ))
-    }
+    crate::process::run_checked(&mut cmd, "running switch-to-configuration", |code| {
+        format!("Activation failed (exit {code})")
+    })
 }
 
 /// Point `profile` at `generation`, adding a profile generation.
@@ -334,22 +324,14 @@ fn nix_env_program() -> std::ffi::OsString {
 }
 
 fn nix_env(profile: &str, args: &[&std::ffi::OsStr]) -> color_eyre::Result<()> {
-    let status = Command::new(nix_env_program())
-        .arg("--profile")
-        .arg(profile)
-        .args(args)
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .wrap_err("running nix-env")?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(eyre!(
-            "Failed to update the system profile (exit {})",
-            status.code().unwrap_or(1)
-        ))
-    }
+    crate::process::run_checked(
+        Command::new(nix_env_program())
+            .arg("--profile")
+            .arg(profile)
+            .args(args),
+        "running nix-env",
+        |code| format!("Failed to update the system profile (exit {code})"),
+    )
 }
 
 #[cfg(test)]
@@ -484,7 +466,7 @@ esac
         }
 
         fn generations(&self) -> Vec<u64> {
-            super::super::discover_generations(&self.profile)
+            super::super::generations::discover_generations(&self.profile)
                 .unwrap()
                 .iter()
                 .map(|g| g.number)

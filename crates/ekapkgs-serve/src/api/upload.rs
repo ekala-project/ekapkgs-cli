@@ -9,14 +9,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use ekapkgs_ui::format::format_bytes;
 
+use super::{internal_error, is_valid_nar_filename, is_valid_nix_hash};
 use crate::AppState;
-
-/// Validate that a string looks like a nix store hash: only lowercase alphanumeric.
-fn is_valid_nix_hash(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-}
 
 /// Validate that a narinfo URL field is safe: `nar/{hash}.nar[.{ext}]`.
 /// Rejects path traversal and unexpected URL patterns.
@@ -26,27 +20,6 @@ fn is_valid_nar_url(s: &str) -> bool {
         Some(filename) => is_valid_nar_filename(filename),
         None => false,
     }
-}
-
-/// Validate that a NAR filename is safe: `{hash}.nar` or `{hash}.nar.{compression}`.
-fn is_valid_nar_filename(s: &str) -> bool {
-    // Must not contain path separators or traversal.
-    if s.contains('/') || s.contains('\\') || s.contains("..") {
-        return false;
-    }
-
-    // Expected formats: {hash}.nar, {hash}.nar.xz, {hash}.nar.zst
-    let hash = if let Some(h) = s.strip_suffix(".nar.xz") {
-        h
-    } else if let Some(h) = s.strip_suffix(".nar.zst") {
-        h
-    } else if let Some(h) = s.strip_suffix(".nar") {
-        h
-    } else {
-        return false;
-    };
-
-    is_valid_nix_hash(hash)
 }
 
 /// Validate the bearer token against the configured write tokens.
@@ -165,17 +138,15 @@ pub async fn put_narinfo(
         Ok(true) => {
             state.metrics.push_narinfo_total.inc();
             // Register with GC tracker if present.
-            if let Some(ref tracker) = state.gc_tracker {
-                tracker.record_access(hash);
-            }
+            state.record_access(hash);
             tracing::debug!("Stored narinfo for {hash}");
             (StatusCode::OK, "ok").into_response()
         },
         Ok(false) => (StatusCode::METHOD_NOT_ALLOWED, "read-only backend").into_response(),
-        Err(e) => {
-            tracing::error!("Failed to store narinfo {hash} from {peer}: {e:#}");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
-        },
+        Err(e) => internal_error(
+            &format!("Failed to store narinfo {hash} from {peer}"),
+            format!("{e:#}"),
+        ),
     }
 }
 
@@ -726,10 +697,7 @@ pub async fn put_nar(
         Ok(nar_bytes) => {
             state.metrics.push_nar_total.inc();
             state.metrics.push_nar_bytes_total.inc_by(nar_bytes);
-            if let Some(ref tracker) = state.gc_tracker {
-                let hash = file.split('.').next().unwrap_or(&file);
-                tracker.record_access(hash);
-            }
+            state.record_access(crate::storage::nar_file_hash(&file));
             tracing::debug!(
                 "Stored NAR {file} ({}) from {peer} in {:.1?}, {:.1?} of it queued",
                 format_bytes(nar_bytes),

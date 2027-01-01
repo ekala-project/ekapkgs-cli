@@ -35,11 +35,24 @@ impl FilesystemBackend {
             None
         }
     }
+
+    /// The raw narinfo text for a store path hash.
+    fn get_narinfo_text(&self, hash: &str) -> color_eyre::Result<Option<String>> {
+        let path = self.root.join(format!("{hash}.narinfo"));
+        if !path.exists() {
+            return Ok(None);
+        }
+        Ok(Some(std::fs::read_to_string(path)?))
+    }
 }
 
 impl StorageBackend for FilesystemBackend {
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn kind(&self) -> &'static str {
+        "filesystem"
     }
 
     fn has_narinfo(&self, hash: &str) -> color_eyre::Result<bool> {
@@ -52,14 +65,6 @@ impl StorageBackend for FilesystemBackend {
             return Ok(None);
         };
         Ok(NarInfo::parse(&text))
-    }
-
-    fn get_narinfo_text(&self, hash: &str) -> color_eyre::Result<Option<String>> {
-        let path = self.root.join(format!("{hash}.narinfo"));
-        if !path.exists() {
-            return Ok(None);
-        }
-        Ok(Some(std::fs::read_to_string(path)?))
     }
 
     fn get_nar(&self, file_path: &str) -> color_eyre::Result<Option<Vec<u8>>> {

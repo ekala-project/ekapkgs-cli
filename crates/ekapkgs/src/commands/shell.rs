@@ -5,13 +5,7 @@ pub fn execute(installables: &[String], extra: &[String]) -> color_eyre::Result<
     let pkgs = installables.join(", ");
     tracing::info!("Entering shell with {pkgs}");
 
-    let mut cmd = NixCommand::new(&["shell"]);
-    for inst in installables {
-        cmd = cmd.arg(inst);
-    }
-    for arg in extra {
-        cmd = cmd.arg(arg);
-    }
+    let cmd = NixCommand::new(&["shell"]).args(installables).args(extra);
 
     let err = cmd.exec().unwrap_err();
     Err(err.into())

@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-color-eyre.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 indicatif.workspace = true
@@ -14,7 +13,6 @@ crossterm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap-verbosity-flag.workspace = true
-log = "0.4"
 
 [lints]
 workspace = true

@@ -6,6 +6,10 @@ use ekapkgs_protocol::ekapkgs::v1::{
 };
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
+/// A gRPC client for a cache server. Cheap to clone: clones share one
+/// connection.
+pub type Client = CacheServiceClient<Channel>;
+
 /// Threshold above which we send a bloom filter instead of a flat list.
 /// At 1000 chunks × 34 bytes ≈ 34 KB (flat list) vs ~1.2 KB (bloom filter).
 const BLOOM_THRESHOLD: usize = 1_000;
@@ -41,12 +45,21 @@ pub fn endpoint(server_url: &str) -> color_eyre::Result<Endpoint> {
     }
 }
 
-/// Connect a gRPC client to the cache server at `server_url`.
-pub async fn connect(server_url: &str) -> color_eyre::Result<CacheServiceClient<Channel>> {
-    let channel = endpoint(server_url)?.connect().await?;
-    Ok(CacheServiceClient::new(channel)
+fn client(channel: Channel) -> Client {
+    CacheServiceClient::new(channel)
         .max_decoding_message_size(MAX_MESSAGE_SIZE)
-        .max_encoding_message_size(MAX_MESSAGE_SIZE))
+        .max_encoding_message_size(MAX_MESSAGE_SIZE)
+}
+
+/// Connect a gRPC client to the cache server at `server_url`.
+pub async fn connect(server_url: &str) -> color_eyre::Result<Client> {
+    Ok(client(endpoint(server_url)?.connect().await?))
+}
+
+/// A gRPC client for the cache server at `server_url` that connects on
+/// first use (and reconnects after failures), for long-running processes.
+pub fn connect_lazy(server_url: &str) -> color_eyre::Result<Client> {
+    Ok(client(endpoint(server_url)?.connect_lazy()))
 }
 
 /// Check whether the cache server is reachable via a gRPC connect with a
@@ -61,10 +74,6 @@ pub async fn check_server(server_url: &str) -> color_eyre::Result<()> {
 
     // Issue a trivial negotiate with empty want/have to confirm the service
     // is responding, not just that TCP connected.
-    let mut client = CacheServiceClient::new(channel)
-        .max_decoding_message_size(MAX_MESSAGE_SIZE)
-        .max_encoding_message_size(MAX_MESSAGE_SIZE);
-
     let request = tonic::Request::new(NegotiateRequest {
         want: Vec::new(),
         have: Vec::new(),
@@ -75,35 +84,21 @@ pub async fn check_server(server_url: &str) -> color_eyre::Result<()> {
         expand_closure: false,
     });
 
-    client.negotiate(request).await?;
+    client(channel).negotiate(request).await?;
     Ok(())
 }
 
 /// Send a negotiate request to the ekapkgs cache server.
 ///
-/// If `target` is provided, the server prioritizes the target and its
-/// transitive runtime dependencies in the download plan (critical path
-/// prioritization).
+/// With `expand_closure`, the server expands the `want` set to the full
+/// transitive runtime closure (following narinfo references), excluding
+/// paths in `have` — `nix-store --realise` semantics.
 pub async fn negotiate(
-    server_url: &str,
+    client: &mut Client,
     want: Vec<String>,
     have: Vec<String>,
+    expand_closure: bool,
 ) -> color_eyre::Result<NegotiateResponse> {
-    negotiate_with_target(server_url, want, have, None).await
-}
-
-/// Send a negotiate request with closure expansion.
-///
-/// The server expands the `want` set to include the full transitive runtime
-/// closure (following narinfo references), excluding paths in `have`.
-/// Equivalent to `nix-store --realise` semantics.
-pub async fn negotiate_closure(
-    server_url: &str,
-    want: Vec<String>,
-    have: Vec<String>,
-) -> color_eyre::Result<NegotiateResponse> {
-    let mut client = connect(server_url).await?;
-
     let request = tonic::Request::new(NegotiateRequest {
         want,
         have,
@@ -111,30 +106,7 @@ pub async fn negotiate_closure(
         trust_roots: Vec::new(),
         supports_cas: true,
         target_hash: String::new(),
-        expand_closure: true,
-    });
-
-    let response = client.negotiate(request).await?;
-    Ok(response.into_inner())
-}
-
-/// Send a negotiate request with a target hash for critical path prioritization.
-pub async fn negotiate_with_target(
-    server_url: &str,
-    want: Vec<String>,
-    have: Vec<String>,
-    target: Option<&str>,
-) -> color_eyre::Result<NegotiateResponse> {
-    let mut client = connect(server_url).await?;
-
-    let request = tonic::Request::new(NegotiateRequest {
-        want,
-        have,
-        accept_compression: vec![Compression::Zstd as i32, Compression::Xz as i32],
-        trust_roots: Vec::new(),
-        supports_cas: true,
-        target_hash: target.unwrap_or_default().to_owned(),
-        expand_closure: false,
+        expand_closure,
     });
 
     let response = client.negotiate(request).await?;
@@ -145,15 +117,12 @@ pub async fn negotiate_with_target(
 ///
 /// When the number of local chunks exceeds `BLOOM_THRESHOLD`, sends a compact
 /// bloom filter instead of the full list of digests.
-#[allow(dead_code)]
 pub async fn negotiate_chunks(
-    server_url: &str,
+    client: &mut Client,
     want: Vec<String>,
     have: Vec<String>,
     have_chunks: Vec<[u8; 32]>,
 ) -> color_eyre::Result<ChunkNegotiateResponse> {
-    let mut client = connect(server_url).await?;
-
     let request = if have_chunks.len() > BLOOM_THRESHOLD {
         let mut bf = BloomFilter::new(have_chunks.len());
         for d in &have_chunks {
@@ -178,10 +147,7 @@ pub async fn negotiate_chunks(
         tonic::Request::new(ChunkNegotiateRequest {
             want,
             have,
-            have_chunks: have_chunks
-                .into_iter()
-                .map(|d| B3Digest { digest: d.to_vec() })
-                .collect(),
+            have_chunks: have_chunks.into_iter().map(B3Digest::from).collect(),
             have_chunks_bloom: Vec::new(),
             bloom_num_hashes: 0,
         })
@@ -196,11 +162,9 @@ pub async fn negotiate_chunks(
 /// Returns a gRPC stream of `NarChunk` messages. The server sends NAR data
 /// for each requested path in order, split into 64 KiB chunks.
 pub async fn stream_nars(
-    server_url: &str,
+    client: &mut Client,
     path_hashes: Vec<String>,
 ) -> color_eyre::Result<tonic::Streaming<NarChunk>> {
-    let mut client = connect(server_url).await?;
-
     let request = tonic::Request::new(StreamNarsRequest { path_hashes });
     let response = client.stream_nars(request).await?;
     Ok(response.into_inner())

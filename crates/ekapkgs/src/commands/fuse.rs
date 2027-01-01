@@ -303,7 +303,7 @@ impl LibFs {
             return Ok(real_path);
         }
 
-        // Extract store hash for negotiation.
+        // Key the download lock by store hash.
         let store_hash = ekapkgs_nix::store::store_path_hash(&entry.store_path)
             .ok_or(EIO)?
             .to_owned();
@@ -315,7 +315,7 @@ impl LibFs {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             locks
-                .entry(store_hash.clone())
+                .entry(store_hash)
                 .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
                 .clone()
         };
@@ -331,28 +331,19 @@ impl LibFs {
 
         // Run the async download on the persistent runtime.
         let download_result = self.rt.block_on(async {
-            let response = crate::negotiate::negotiate_closure(
+            let stats = crate::prefetch::pull_closure(
                 &self.server_url,
-                vec![store_hash.clone()],
-                vec![],
+                self.max_parallel,
+                std::slice::from_ref(&entry.store_path),
             )
             .await?;
 
-            if response.available.is_empty() {
+            if stats.available == 0 && !real_path.exists() {
                 return Err(color_eyre::eyre::eyre!(
                     "Package {} not available on cache",
                     entry.package
                 ));
             }
-
-            crate::prefetch::import_with_fallback(
-                &self.server_url,
-                &response,
-                vec![store_hash],
-                vec![],
-                self.max_parallel,
-            )
-            .await?;
 
             Ok(())
         });

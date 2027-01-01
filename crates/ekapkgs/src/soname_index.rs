@@ -27,11 +27,11 @@ pub struct SonameIndex {
 impl SonameIndex {
     /// Load the soname index from the local cache, falling back to remote download.
     pub fn load() -> color_eyre::Result<Self> {
-        let data = if let Some(data) = crate::commands::search::read_index("sonames")? {
+        let data = if let Some(data) = crate::index_cache::read_index("sonames")? {
             data
         } else if let Ok(config) = crate::config::ClientConfig::load() {
             if let Some(url) = &config.defaults.index_url {
-                crate::commands::search::try_download_index(url, "sonames")?
+                crate::index_cache::try_download_index(url, "sonames")?
             } else {
                 return Err(color_eyre::eyre::eyre!(
                     "No soname index available. Configure index_url in config.toml or provide a \

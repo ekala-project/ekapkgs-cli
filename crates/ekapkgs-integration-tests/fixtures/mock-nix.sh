@@ -9,6 +9,7 @@
 #   MOCK_NIX_OUT_PATH  output path of the one derivation the mock knows
 #   MOCK_NIX_DRV_PATH  its .drv path
 #   MOCK_NIX_HAVE      space-separated store paths `path-info` reports valid
+#                      (plain, or as `--json` map entries; others map to null)
 #   MOCK_NIX_EXIT      exit code for every other command (default 0)
 #
 # Only shell builtins are used, so the mock works under an empty PATH.
@@ -54,6 +55,25 @@ derivation)
     ;;
 path-info)
     shift
+    json=
+    for a in "$@"; do
+        [ "$a" = --json ] && json=1
+    done
+    if [ -n "$json" ]; then
+        # Map form (Nix >= 2.19): invalid paths map to null, exit 0.
+        sep='{'
+        for a in "$@"; do
+            case $a in -*) continue ;; esac
+            case $have in
+            *" $a "*) printf '%s"%s":{"narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","narSize":0,"references":[]}' "$sep" "$a" ;;
+            *) printf '%s"%s":null' "$sep" "$a" ;;
+            esac
+            sep=','
+        done
+        [ "$sep" = '{' ] && printf '{'
+        printf '}\n'
+        exit 0
+    fi
     rc=0
     for a in "$@"; do
         case $a in -*) continue ;; esac

@@ -3,9 +3,10 @@
 //! Parses nix's `--log-format internal-json` stderr output and renders a live
 //! DAG-like display of derivation build status.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::{cursor, terminal};
 use serde::Deserialize;
@@ -23,25 +24,56 @@ const ACT_BUILD_WAITING: u32 = 111;
 const RES_SET_PHASE: u32 = 104;
 const RES_PROGRESS: u32 = 105;
 
+/// Minimum time between two redraws when the state changed.
+const RENDER_INTERVAL: Duration = Duration::from_millis(100);
+/// Redraw at least this often while idle, so elapsed timers keep ticking.
+const TICK_INTERVAL: Duration = Duration::from_secs(1);
+
 // --- JSON event parsing ---
 
+/// One `@nix` event. Strings borrow from the line where possible, so the
+/// (ignored) build log lines don't allocate.
 #[derive(Debug, Deserialize)]
-struct NixEvent {
-    action: String,
+struct NixEvent<'a> {
+    #[serde(borrow)]
+    action: Cow<'a, str>,
     #[serde(default)]
     id: u64,
     #[serde(default)]
     level: u32,
-    #[serde(default)]
-    text: String,
+    #[serde(borrow, default)]
+    text: Cow<'a, str>,
     #[serde(rename = "type", default)]
     activity_type: u32,
-    #[serde(default)]
-    parent: u64,
-    #[serde(default)]
-    fields: Vec<serde_json::Value>,
-    #[serde(default)]
-    msg: String,
+    #[serde(borrow, default)]
+    fields: Vec<Field<'a>>,
+    #[serde(borrow, default)]
+    msg: Cow<'a, str>,
+}
+
+/// An entry of an event's `fields` array.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Field<'a> {
+    Int(u64),
+    Str(#[serde(borrow)] Cow<'a, str>),
+    Other(serde::de::IgnoredAny),
+}
+
+impl Field<'_> {
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Field::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Field::Str(s) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 // --- State tracking ---
@@ -49,26 +81,17 @@ struct NixEvent {
 #[derive(Debug, Clone)]
 struct Activity {
     activity_type: u32,
-    #[allow(dead_code)]
-    parent: u64,
     text: String,
     drv_name: Option<String>,
     phase: Option<String>,
     started_at: Instant,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DrvState {
-    Downloading,
-    Succeeded,
-    Failed,
-}
-
 /// Live build progress monitor that parses nix internal-json events.
 pub struct BuildMonitor {
     activities: HashMap<u64, Activity>,
-    /// Completed/failed derivation names for the summary.
-    completed: Vec<(String, DrvState, std::time::Duration)>,
+    /// Failed derivation names for the summary.
+    failures: Vec<String>,
     /// Aggregate counters.
     build_done: u64,
     build_expected: u64,
@@ -85,6 +108,10 @@ pub struct BuildMonitor {
     error_messages: Vec<String>,
     /// Whether we've started rendering.
     has_rendered: bool,
+    /// When the last frame was drawn.
+    last_render: Option<Instant>,
+    /// Whether an event changed what the frame shows since the last draw.
+    dirty: bool,
     /// Whether we've seen any actual build activity (not just downloads).
     /// Set to true when we see ACT_BUILD start or build_expected > 0.
     saw_builds: bool,
@@ -97,7 +124,7 @@ impl BuildMonitor {
     pub fn new() -> Self {
         Self {
             activities: HashMap::new(),
-            completed: Vec::new(),
+            failures: Vec::new(),
             build_done: 0,
             build_expected: 0,
             build_running: 0,
@@ -109,6 +136,8 @@ impl BuildMonitor {
             last_render_lines: 0,
             last_frame: String::new(),
             has_rendered: false,
+            last_render: None,
+            dirty: false,
             saw_builds: false,
             saw_expected: false,
         }
@@ -148,28 +177,30 @@ impl BuildMonitor {
             return;
         };
 
-        let Ok(event) = serde_json::from_str::<NixEvent>(json_str) else {
+        let Ok(event) = serde_json::from_str::<NixEvent<'_>>(json_str) else {
             return;
         };
 
-        match event.action.as_str() {
+        let changed = match &*event.action {
             "start" => self.handle_start(&event),
             "stop" => self.handle_stop(&event),
             "result" => self.handle_result(&event),
             "msg" => self.handle_msg(&event),
-            _ => {},
-        }
+            _ => false,
+        };
+        self.dirty |= changed;
     }
 
-    fn handle_start(&mut self, event: &NixEvent) {
+    /// Returns whether the event changed what the display shows.
+    fn handle_start(&mut self, event: &NixEvent<'_>) -> bool {
         let drv_name = match event.activity_type {
             ACT_BUILD | ACT_BUILD_WAITING => {
                 // fields[0] = drv path, fields[1] = human name (sometimes)
-                let name = if event.fields.len() > 1 {
-                    event.fields[1].as_str().map(std::borrow::ToOwned::to_owned)
-                } else {
-                    None
-                };
+                let name = event
+                    .fields
+                    .get(1)
+                    .and_then(Field::as_str)
+                    .map(ToOwned::to_owned);
                 name.or_else(|| extract_drv_name(&event.text))
             },
             ACT_SUBSTITUTE | ACT_COPY_PATH => extract_drv_name(&event.text),
@@ -178,8 +209,7 @@ impl BuildMonitor {
 
         let activity = Activity {
             activity_type: event.activity_type,
-            parent: event.parent,
-            text: event.text.clone(),
+            text: event.text.clone().into_owned(),
             drv_name,
             phase: None,
             started_at: Instant::now(),
@@ -189,34 +219,27 @@ impl BuildMonitor {
             self.saw_builds = true;
         }
 
+        let shown = is_displayed(event.activity_type);
         self.activities.insert(event.id, activity);
+        shown
     }
 
-    fn handle_stop(&mut self, event: &NixEvent) {
-        if let Some(activity) = self.activities.remove(&event.id) {
-            let elapsed = activity.started_at.elapsed();
-            let name = activity.drv_name.unwrap_or_else(|| activity.text.clone());
-
-            match activity.activity_type {
-                ACT_BUILD => {
-                    self.completed.push((name, DrvState::Succeeded, elapsed));
-                },
-                ACT_SUBSTITUTE | ACT_COPY_PATH => {
-                    self.completed.push((name, DrvState::Downloading, elapsed));
-                },
-                _ => {},
-            }
-        }
+    fn handle_stop(&mut self, event: &NixEvent<'_>) -> bool {
+        self.activities
+            .remove(&event.id)
+            .is_some_and(|a| is_displayed(a.activity_type))
     }
 
-    fn handle_result(&mut self, event: &NixEvent) {
+    fn handle_result(&mut self, event: &NixEvent<'_>) -> bool {
         match event.activity_type {
             RES_SET_PHASE => {
-                if let Some(phase) = event.fields.first().and_then(|v| v.as_str()) {
+                if let Some(phase) = event.fields.first().and_then(Field::as_str) {
                     if let Some(activity) = self.activities.get_mut(&event.id) {
                         activity.phase = Some(phase.to_owned());
+                        return true;
                     }
                 }
+                false
             },
             RES_PROGRESS if event.fields.len() >= 4 => {
                 // fields: [done, expected, running, failed]
@@ -228,48 +251,74 @@ impl BuildMonitor {
                             self.build_running = event.fields[2].as_u64().unwrap_or(0);
                             self.saw_expected = true;
                             self.build_failed = event.fields[3].as_u64().unwrap_or(0);
+                            true
                         },
                         ACT_COPY_PATHS => {
                             self.download_done = event.fields[0].as_u64().unwrap_or(0);
                             self.download_expected = event.fields[1].as_u64().unwrap_or(0);
                             self.saw_expected = true;
+                            true
                         },
-                        _ => {},
+                        _ => false,
                     }
+                } else {
+                    false
                 }
             },
-            _ => {},
+            _ => false,
         }
     }
 
-    fn handle_msg(&mut self, event: &NixEvent) {
+    fn handle_msg(&mut self, event: &NixEvent<'_>) -> bool {
         if event.msg.is_empty() {
-            return;
+            return false;
         }
 
         // Level 0 = error, level 1 = warning.
         if event.level <= 1 {
-            self.error_messages.push(event.msg.clone());
+            self.error_messages.push(event.msg.clone().into_owned());
         }
 
-        // Track build failures for the DAG display.
+        // Track build failures for the final summary.
         if event.level == 0 && event.msg.contains("failed") {
             if let Some(name) = extract_drv_name(&event.msg) {
-                self.completed
-                    .push((name, DrvState::Failed, self.start_time.elapsed()));
+                self.failures.push(name);
             }
         }
+        // Messages aren't part of the live frame.
+        false
     }
 
     /// Render the current state to stderr with nom-style tree display.
     ///
+    /// Cheap to call after every line: a frame is drawn at most every
+    /// [`RENDER_INTERVAL`] when an event changed the state, and every
+    /// [`TICK_INTERVAL`] otherwise (to advance the timers). [`finish`]
+    /// prints the final state and failures regardless.
+    ///
     /// Suppresses rendering when there are no actual builds to show
     /// (e.g., fully cached closures where nix reports 0 expected builds).
+    ///
+    /// [`finish`]: Self::finish
     pub fn render(&mut self) {
         if !self.should_render() {
             return;
         }
         self.has_rendered = true;
+
+        let now = Instant::now();
+        if let Some(last) = self.last_render {
+            let due = if self.dirty {
+                RENDER_INTERVAL
+            } else {
+                TICK_INTERVAL
+            };
+            if now.duration_since(last) < due {
+                return;
+            }
+        }
+        self.last_render = Some(now);
+        self.dirty = false;
 
         let mut lines: Vec<String> = Vec::new();
 
@@ -471,19 +520,14 @@ impl BuildMonitor {
         let mut stderr = std::io::stderr();
 
         // Show all failures.
-        let failures: Vec<_> = self
-            .completed
-            .iter()
-            .filter(|(_, s, _)| *s == DrvState::Failed)
-            .collect();
-        if !failures.is_empty() {
+        if !self.failures.is_empty() {
             let _ = writeln!(
                 stderr,
                 " {} {}",
                 "Failures".red().bold(),
                 "━".repeat(34).dim()
             );
-            for (name, ..) in &failures {
+            for name in &self.failures {
                 let _ = writeln!(stderr, "  {} {}", "✘".red().bold(), name.red());
             }
             let _ = writeln!(stderr);
@@ -522,6 +566,14 @@ impl Default for BuildMonitor {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether activities of this type appear in the live frame.
+fn is_displayed(activity_type: u32) -> bool {
+    matches!(
+        activity_type,
+        ACT_BUILD | ACT_BUILD_WAITING | ACT_SUBSTITUTE | ACT_COPY_PATH
+    )
 }
 
 /// Extract a human-readable derivation name from a nix text/path.
@@ -647,8 +699,31 @@ mod tests {
         );
         monitor.process_line(r#"@nix {"action":"stop","id":42}"#);
         assert!(!monitor.activities.contains_key(&42));
-        assert_eq!(monitor.completed.len(), 1);
-        assert_eq!(monitor.completed[0].1, DrvState::Succeeded);
+        // Only failures are recorded for the summary.
+        assert!(monitor.failures.is_empty());
+        assert!(monitor.dirty);
+    }
+
+    #[test]
+    fn failed_msg_is_recorded() {
+        let mut monitor = BuildMonitor::new();
+        monitor.process_line(
+            r#"@nix {"action":"msg","level":0,"msg":"builder for '/nix/store/abc-hello-1.0.drv' failed with exit code 1"}"#,
+        );
+        assert_eq!(monitor.failures, vec!["hello-1.0".to_owned()]);
+        assert_eq!(monitor.error_messages().len(), 1);
+    }
+
+    #[test]
+    fn build_log_lines_do_not_dirty() {
+        let mut monitor = BuildMonitor::new();
+        monitor.process_line(
+            r#"@nix {"action":"result","id":42,"type":101,"fields":["some \u001b[1mlog\u001b[0m line"]}"#,
+        );
+        assert!(!monitor.dirty);
+        monitor
+            .process_line(r#"@nix {"action":"result","id":42,"type":101,"fields":["plain line"]}"#);
+        assert!(!monitor.dirty);
     }
 
     #[test]

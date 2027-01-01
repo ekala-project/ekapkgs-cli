@@ -73,7 +73,7 @@ fn cmd_metadata(flake_ref: &str) -> color_eyre::Result<()> {
         println!("{}: {}", "Revision".bold(), &rev[..12.min(rev.len())]);
     }
     if let Some(modified) = meta.get("lastModified").and_then(serde_json::Value::as_i64) {
-        let dt = chrono_format_timestamp(modified);
+        let dt = format_timestamp(modified);
         println!("{}: {dt}", "Last modified".bold());
     }
 
@@ -101,7 +101,7 @@ fn cmd_metadata(flake_ref: &str) -> color_eyre::Result<()> {
                             let modified = locked
                                 .and_then(|l| l.get("lastModified"))
                                 .and_then(serde_json::Value::as_i64)
-                                .map(chrono_format_timestamp)
+                                .map(format_timestamp)
                                 .unwrap_or_default();
 
                             println!(
@@ -149,29 +149,12 @@ fn cmd_metadata(flake_ref: &str) -> color_eyre::Result<()> {
     Ok(())
 }
 
-fn chrono_format_timestamp(ts: i64) -> String {
-    // Simple UTC date formatting without pulling in chrono.
-    // Unix timestamp to YYYY-MM-DD HH:MM:SS UTC.
-    let secs_per_day: i64 = 86400;
-    let days = ts / secs_per_day;
-    let rem = ts % secs_per_day;
-    let hours = rem / 3600;
-    let mins = (rem % 3600) / 60;
-    let secs = rem % 60;
-
-    // Days since epoch to Y-M-D (simplified civil calendar from Howard Hinnant).
-    let z = days + 719468;
-    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-
-    format!("{y:04}-{m:02}-{d:02} {hours:02}:{mins:02}:{secs:02} UTC")
+/// Format a Unix timestamp as `YYYY-MM-DD HH:MM:SS UTC`.
+fn format_timestamp(ts: i64) -> String {
+    match jiff::Timestamp::from_second(ts) {
+        Ok(t) => t.strftime("%Y-%m-%d %H:%M:%S UTC").to_string(),
+        Err(_) => ts.to_string(),
+    }
 }
 
 /// Guard that restores flake.lock from a disk-persisted backup on drop.
@@ -323,4 +306,16 @@ fn cmd_update_diff(input: &str, installable: &str) -> color_eyre::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_unix_timestamps_in_utc() {
+        assert_eq!(format_timestamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_timestamp(1_700_000_000), "2023-11-14 22:13:20 UTC");
+        assert_eq!(format_timestamp(951_782_400), "2000-02-29 00:00:00 UTC");
+    }
 }

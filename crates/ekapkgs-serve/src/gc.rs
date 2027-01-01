@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ekapkgs_ui::format::format_bytes;
 use rusqlite::{Connection, params};
 use tokio::sync::mpsc;
 
@@ -379,7 +380,9 @@ async fn gc_loop(
                 if pending.len() >= 500 {
                     let batch = std::mem::take(&mut pending);
                     let db = db_path.clone();
-                    let _ = tokio::task::spawn_blocking(move || flush_accesses(&db, &batch)).await;
+                    let root = cache_root.clone();
+                    let _ = tokio::task::spawn_blocking(move || flush_accesses(&db, &root, &batch))
+                        .await;
                 }
             }
 
@@ -387,7 +390,9 @@ async fn gc_loop(
                 if !pending.is_empty() {
                     let batch = std::mem::take(&mut pending);
                     let db = db_path.clone();
-                    let _ = tokio::task::spawn_blocking(move || flush_accesses(&db, &batch)).await;
+                    let root = cache_root.clone();
+                    let _ = tokio::task::spawn_blocking(move || flush_accesses(&db, &root, &batch))
+                        .await;
                 }
 
                 let db = db_path.clone();
@@ -457,7 +462,12 @@ fn now_unix() -> u64 {
 /// Deduplicates hashes within the batch so each path is updated at most
 /// once per flush, and quantizes timestamps to 1-hour granularity since
 /// LRU eviction doesn't need second-level precision.
-fn flush_accesses(db_path: &Path, hashes: &[String]) {
+///
+/// A hash without a row yet is a path pushed since startup (uploads record
+/// an access once stored): it is registered from its narinfo in
+/// `cache_root`, as the initial scan does, so it becomes a GC candidate.
+/// Hashes with no narinfo on disk (such as NAR file hashes) are ignored.
+fn flush_accesses(db_path: &Path, cache_root: &Path, hashes: &[String]) {
     let conn = match open_db(db_path) {
         Ok(c) => c,
         Err(e) => {
@@ -474,14 +484,73 @@ fn flush_accesses(db_path: &Path, hashes: &[String]) {
     let unique: HashSet<&str> = hashes.iter().map(String::as_str).collect();
 
     if let Ok(tx) = conn.unchecked_transaction() {
+        let mut registered = 0u64;
         for hash in &unique {
-            let _ = tx.execute(
-                "UPDATE store_paths SET last_access = ?1 WHERE hash = ?2",
-                params![quantized as i64, *hash],
-            );
+            let updated = tx
+                .execute(
+                    "UPDATE store_paths SET last_access = ?1 WHERE hash = ?2",
+                    params![quantized as i64, *hash],
+                )
+                .unwrap_or(1);
+            // Only plain hashes can name a narinfo file.
+            if updated == 0 && hash.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                match register_path(&tx, cache_root, hash, now) {
+                    Ok(true) => registered += 1,
+                    Ok(false) => {},
+                    Err(e) => tracing::warn!("GC flush: failed to register {hash}: {e}"),
+                }
+            }
         }
-        let _ = tx.commit();
+        if tx.commit().is_ok() && registered > 0 {
+            tracing::debug!("GC: registered {registered} new paths");
+        }
     }
+}
+
+/// Add `hash` to the GC database from its `{hash}.narinfo` in `cache_root`,
+/// with its NAR and narinfo sizes and its references. Returns `false` if
+/// there is no (parseable) narinfo for it.
+fn register_path(
+    conn: &Connection,
+    cache_root: &Path,
+    hash: &str,
+    now: u64,
+) -> color_eyre::Result<bool> {
+    let Ok(narinfo_text) = std::fs::read_to_string(cache_root.join(format!("{hash}.narinfo")))
+    else {
+        return Ok(false);
+    };
+    let Some(narinfo) = crate::storage::NarInfo::parse(&narinfo_text) else {
+        return Ok(false);
+    };
+
+    let narinfo_size = narinfo_text.len() as u64;
+    let nar_path = cache_root.join(&narinfo.url);
+    let file_size = std::fs::metadata(&nar_path).map(|m| m.len()).unwrap_or(0);
+
+    conn.execute(
+        "INSERT OR IGNORE INTO store_paths (hash, store_path, nar_url, file_size, narinfo_size, \
+         last_access, added_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            hash,
+            narinfo.store_path,
+            narinfo.url,
+            file_size as i64,
+            narinfo_size as i64,
+            now as i64,
+            now as i64,
+        ],
+    )?;
+
+    for reference in &narinfo.references {
+        let ref_hash = ekapkgs_nix::store::store_path_hash(reference).unwrap_or(reference);
+        conn.execute(
+            "INSERT OR IGNORE INTO refs (referrer, referee) VALUES (?1, ?2)",
+            params![hash, ref_hash],
+        )?;
+    }
+    Ok(true)
 }
 
 // --- GC algorithm ---
@@ -743,41 +812,9 @@ fn initial_scan(db_path: &Path, cache_root: &Path) -> color_eyre::Result<()> {
             continue;
         }
 
-        let Ok(narinfo_text) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Some(narinfo) = crate::storage::NarInfo::parse(&narinfo_text) else {
-            continue;
-        };
-
-        let narinfo_size = narinfo_text.len() as u64;
-        let nar_path = cache_root.join(&narinfo.url);
-        let file_size = std::fs::metadata(&nar_path).map(|m| m.len()).unwrap_or(0);
-
-        tx.execute(
-            "INSERT OR IGNORE INTO store_paths (hash, store_path, nar_url, file_size, \
-             narinfo_size, last_access, added_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                hash,
-                narinfo.store_path,
-                narinfo.url,
-                file_size as i64,
-                narinfo_size as i64,
-                now as i64,
-                now as i64,
-            ],
-        )?;
-
-        for reference in &narinfo.references {
-            let ref_hash = reference.split('-').next().unwrap_or(reference);
-            tx.execute(
-                "INSERT OR IGNORE INTO refs (referrer, referee) VALUES (?1, ?2)",
-                params![hash, ref_hash],
-            )?;
+        if register_path(&tx, cache_root, hash, now)? {
+            count += 1;
         }
-
-        count += 1;
     }
 
     tx.commit()?;
@@ -818,22 +855,6 @@ pub fn parse_byte_size(s: &str) -> color_eyre::Result<u64> {
     };
 
     Ok((num * multiplier as f64) as u64)
-}
-
-pub fn format_bytes(bytes: u64) -> String {
-    const GIB: u64 = 1_073_741_824;
-    const MIB: u64 = 1_048_576;
-    const KIB: u64 = 1_024;
-
-    if bytes >= GIB {
-        format!("{:.1} GiB", bytes as f64 / GIB as f64)
-    } else if bytes >= MIB {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.1} KiB", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 #[cfg(test)]
@@ -877,5 +898,55 @@ mod tests {
         assert_eq!(format_bytes(500), "500 B");
         assert_eq!(format_bytes(1_048_576), "1.0 MiB");
         assert_eq!(format_bytes(1_073_741_824), "1.0 GiB");
+    }
+
+    #[test]
+    fn flush_registers_paths_pushed_after_startup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let db = root.join(".ekapkgs-gc.db");
+        create_tables(&open_db(&db).unwrap()).unwrap();
+        initial_scan(&db, root).unwrap();
+
+        // Pushed after the initial scan.
+        let narinfo = "StorePath: /nix/store/aaa-pkg-1.0\nURL: nar/fff.nar\nNarHash: \
+                       sha256:abc\nNarSize: 100\nReferences: aaa-pkg-1.0 bbb-dep-2.0\n";
+        std::fs::write(root.join("aaa.narinfo"), narinfo).unwrap();
+        std::fs::create_dir(root.join("nar")).unwrap();
+        std::fs::write(root.join("nar/fff.nar"), [0u8; 42]).unwrap();
+
+        // The NAR upload records its file hash, which names no narinfo.
+        flush_accesses(&db, root, &["aaa".to_owned(), "fff".to_owned()]);
+
+        let conn = open_db(&db).unwrap();
+        let (file_size, narinfo_size): (i64, i64) = conn
+            .query_row(
+                "SELECT file_size, narinfo_size FROM store_paths WHERE hash = 'aaa'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(file_size, 42);
+        assert_eq!(narinfo_size, narinfo.len() as i64);
+        let paths: i64 = conn
+            .query_row("SELECT COUNT(*) FROM store_paths", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(paths, 1);
+        let mut refs: Vec<String> = conn
+            .prepare("SELECT referee FROM refs WHERE referrer = 'aaa'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        refs.sort();
+        assert_eq!(refs, ["aaa", "bbb"]);
+
+        // A later access only updates it.
+        flush_accesses(&db, root, &["aaa".to_owned()]);
+        let paths: i64 = conn
+            .query_row("SELECT COUNT(*) FROM store_paths", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(paths, 1);
     }
 }

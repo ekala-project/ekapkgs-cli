@@ -1,4 +1,4 @@
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use ekapkgs_nix::installable::Installable;
 use ekapkgs_nix::{NixCommand, NixError, eval, store};
@@ -22,35 +22,18 @@ pub fn execute(
         ActivationMode::Test => "test",
     };
 
-    // Phase 1: Build
-    tracing::info!("Building {installable}...");
-
-    if let Some(cache) = config.primary_cache() {
-        let spinner = ekapkgs_ui::progress::spinner("Evaluating closure...");
-        let closure_paths = crate::build_closure::build_closure_paths(
-            &cache.url,
-            &inst,
-            crate::build_closure::Goal::Outputs,
-        )?;
-        spinner.finish_and_clear();
-
-        crate::prefetch::prefetch_closure(&config, &closure_paths)?;
+    if build_host.is_some() {
+        // Remote build — use nixos-rebuild for the full lifecycle. The
+        // closure is built remotely, so there is nothing to prefetch here.
+        return deploy_via_nixos_rebuild(installable, target_host, build_host, mode_flag, dry_run);
     }
 
-    let system_path = if build_host.is_some() {
-        // Remote build — use nixos-rebuild for the full lifecycle.
-        return deploy_via_nixos_rebuild(installable, target_host, build_host, mode_flag, dry_run);
-    } else {
-        // Local build.
-        // A system configuration has the single output `out`.
-        let path = eval::build_out_paths(&inst, &[])?.swap_remove(0);
-
-        tracing::info!("Built {}", path);
-        path
-    };
-
     if dry_run {
-        // Show what would happen.
+        // Show what would happen without building or downloading anything.
+        let system_path = eval::output_paths(&inst)?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
         let spinner = ekapkgs_ui::progress::spinner("Analyzing closure...");
         let closure_paths = eval::derivation_closure_paths(&inst)?;
         spinner.finish_and_clear();
@@ -70,6 +53,18 @@ pub fn execute(
         );
         return Ok(());
     }
+
+    // Phase 1: Build locally, fetching what the cache has first.
+    tracing::info!("Building {installable}...");
+    crate::prefetch::prefetch_installable(
+        &config,
+        &inst,
+        crate::build_closure::Goal::Outputs,
+        "Evaluating closure...",
+    )?;
+    // A system configuration has the single output `out`.
+    let system_path = eval::build_out_paths(&inst, &[])?.swap_remove(0);
+    tracing::info!("Built {}", system_path);
 
     // Phase 2: Transfer closure to target via SSH.
     tracing::info!("Copying closure to {target_host}...");
@@ -93,25 +88,20 @@ pub fn execute(
     tracing::info!("Activating on {target_host} ({mode_flag})...");
 
     let activate_cmd = format!("{system_path}/bin/switch-to-configuration {mode_flag}");
-    let status = Command::new("ssh")
-        .arg(target_host)
-        .arg("sudo")
-        .arg(&activate_cmd)
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|e| color_eyre::eyre::eyre!("failed to ssh to {target_host}: {e}"))?;
-
-    if !status.success() {
-        tracing::error!(
-            "To roll back on the remote host, run:\n  ssh {target_host} sudo \
-             /nix/var/nix/profiles/system/bin/switch-to-configuration switch"
-        );
-        return Err(color_eyre::eyre::eyre!(
-            "Activation failed on {target_host} (exit {})",
-            status.code().unwrap_or(1)
-        ));
-    }
+    crate::process::run_checked(
+        Command::new("ssh")
+            .arg(target_host)
+            .arg("sudo")
+            .arg(&activate_cmd),
+        &format!("failed to ssh to {target_host}"),
+        |code| {
+            tracing::error!(
+                "To roll back on the remote host, run:\n  ssh {target_host} sudo \
+                 /nix/var/nix/profiles/system/bin/switch-to-configuration switch"
+            );
+            format!("Activation failed on {target_host} (exit {code})")
+        },
+    )?;
 
     tracing::info!("Deploy complete");
     Ok(())
@@ -138,18 +128,9 @@ fn deploy_via_nixos_rebuild(
         cmd.arg("--dry-run");
     }
 
-    let status = cmd
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|e| color_eyre::eyre::eyre!("failed to run nixos-rebuild: {e}"))?;
-
-    if !status.success() {
-        return Err(color_eyre::eyre::eyre!(
-            "nixos-rebuild failed (exit {})",
-            status.code().unwrap_or(1)
-        ));
-    }
+    crate::process::run_checked(&mut cmd, "failed to run nixos-rebuild", |code| {
+        format!("nixos-rebuild failed (exit {code})")
+    })?;
 
     tracing::info!("Deploy complete");
     Ok(())
