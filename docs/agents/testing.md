@@ -38,6 +38,7 @@ Tests that need a real nix start with `require_real_nix!()`. Without a working `
 
 - The fixture's derivations fail if built, so an output in the fresh store was substituted. The harness writes NARs and narinfos into the cache itself, then signs them with `nix store sign --store file://...`; out-paths are evaluated in a separate throwaway store. The host store is never touched, and needs no daemon or trusted-user rights.
 - `Builder::salt` gives two environments the same out-paths; `pinned()` uses the checked-in `salt` file; `unpushed()` leaves the cache empty; `negotiated()` puts `ekapkgs-serve` (filesystem backend, same key) in front of the cache, writes the client `config.toml`, and gives nix no substituter, so only negotiation can deliver.
+- `run` and `shell` execute programs from the fresh store, so nix bind-mounts `<dir>/fresh/nix/store` on `/nix/store` in an unprivileged user namespace. Hosts that deny that mount fail those cases with `mounting '.../fresh/nix/store' on '/nix/store': Permission denied`; on Ubuntu 24.04 (including GitHub's `ubuntu-latest`) set `kernel.apparmor_restrict_unprivileged_userns=0`, as CI's Test job does
 - Helpers: `installable()`, `cache_url()`, `out_path()`, `closure()`, `greeting()`, `fresh_store_paths()`, `valid_in_fresh_store()`, `build`/`run_fixture`/`shell` and their `nix_*` baselines, and `nix()`/`ekapkgs()`/`command()` for anything else. `valid_in_host_store()` queries the caller's own store.
 - Nix makes store directories read-only; `Drop` makes them writable so the temp dir can be removed.
 
