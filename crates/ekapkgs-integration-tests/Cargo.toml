@@ -29,5 +29,9 @@ path = "src/integration.rs"
 name = "cli_surface"
 path = "src/cli_surface.rs"
 
+[[test]]
+name = "fresh_env"
+path = "src/fresh_env_tests.rs"
+
 [lints]
 workspace = true

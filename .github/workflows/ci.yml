@@ -40,6 +40,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
+      # `nix run`/`nix shell` against the tests' chroot store
+      # (`local?root=...`) bind-mount it on /nix/store in an unprivileged
+      # user namespace; Ubuntu 24.04's AppArmor policy denies that mount.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - run: nix develop --command cargo build --workspace
       - run: nix develop --command cargo test --workspace
 

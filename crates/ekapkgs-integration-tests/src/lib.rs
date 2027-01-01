@@ -2,16 +2,26 @@
 //!
 //! - [`mock_nix`]: a fake `nix` that logs its argv, for testing dispatch and argument routing
 //!   without a real nix.
+//! - [`fresh_env`]: a fresh root store fed by a signed `file://` cache, for cold-path tests against
+//!   a real nix.
 //! - [`serve`]: an `ekapkgs-serve` process over a filesystem cache.
+//!
+//! Tests that need a real nix call [`require_real_nix!`] first. It skips the
+//! test, with one line on stderr, when nix is missing or
+//! `EKAPKGS_SKIP_REAL_NIX=1` is set.
 
+pub mod fresh_env;
 pub mod mock_nix;
 pub mod serve;
 
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// Set to `1` to skip every test that needs a real nix.
+pub const SKIP_REAL_NIX_ENV: &str = "EKAPKGS_SKIP_REAL_NIX";
 
 /// The workspace root.
 pub fn workspace_root() -> PathBuf {
@@ -40,6 +50,70 @@ pub fn cargo_bin(name: &str) -> PathBuf {
         path.display()
     );
     path
+}
+
+/// Why tests that need a real nix can't run here, if they can't.
+pub fn real_nix_unavailable() -> Option<String> {
+    if std::env::var_os(SKIP_REAL_NIX_ENV).is_some_and(|v| v == "1") {
+        return Some(format!("{SKIP_REAL_NIX_ENV}=1"));
+    }
+    match Command::new("nix")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => None,
+        Ok(out) => Some(format!("`nix --version` exited with {}", out.status)),
+        Err(e) => Some(format!("no `nix` on PATH ({e})")),
+    }
+}
+
+/// Write the skip line for the current test.
+///
+/// Writes to the stderr handle directly: libtest captures `eprintln!` and
+/// shows it only for failing tests, and a skip must be visible.
+pub fn report_skip(reason: &str) {
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or("<unknown test>");
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "SKIP {test}: needs a real nix, skipped: {reason}"
+    );
+}
+
+/// Return from the current test, with a skip line, unless a real nix is
+/// available.
+#[macro_export]
+macro_rules! require_real_nix {
+    () => {
+        if let Some(reason) = $crate::real_nix_unavailable() {
+            $crate::report_skip(&reason);
+            return;
+        }
+    };
+}
+
+/// Make every directory under `path` writable, so the tree can be removed.
+///
+/// Nix makes store directories read-only, which stops `TempDir` from
+/// deleting a store it created.
+pub fn make_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let mut perms = meta.permissions();
+    perms.set_mode(perms.mode() | 0o700);
+    let _ = std::fs::set_permissions(path, perms);
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            make_writable(&entry.path());
+        }
+    }
 }
 
 /// A finished (or killed) child process.
