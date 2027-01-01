@@ -131,20 +131,8 @@ pub enum OptionType {
 
 const INDEX_NAME: &str = "service-options";
 
-fn cache_dir() -> color_eyre::Result<PathBuf> {
-    let dir = directories::ProjectDirs::from("", "", "ekapkgs")
-        .map(|d| d.cache_dir().to_path_buf())
-        .unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            PathBuf::from(home).join(".cache/ekapkgs")
-        });
-    let index_dir = dir.join("indexes");
-    std::fs::create_dir_all(&index_dir)?;
-    Ok(index_dir)
-}
-
 fn index_path() -> color_eyre::Result<PathBuf> {
-    Ok(cache_dir()?.join(format!("{INDEX_NAME}.json.zst")))
+    Ok(crate::dirs::index_cache_dir()?.join(format!("{INDEX_NAME}.json.zst")))
 }
 
 /// Write the schema to the cache as zstd-compressed JSON.
@@ -398,16 +386,14 @@ pub fn generate(flake: &str) -> color_eyre::Result<ServiceOptionsSchema> {
         "#
     );
 
-    let output = NixCommand::new(&["eval"])
+    // --raw outputs the string value without nix quoting, so stdout is
+    // the JSON directly.
+    let schema: ServiceOptionsSchema = NixCommand::new(&["eval"])
         .arg("--raw")
         .arg("--impure")
         .arg("--expr")
         .arg(&expr)
-        .output()?;
-
-    // --raw outputs the string value without nix quoting, so stdout is
-    // the JSON directly.
-    let schema: ServiceOptionsSchema = serde_json::from_slice(&output.stdout)?;
+        .json()?;
     Ok(schema)
 }
 

@@ -102,64 +102,15 @@ impl NarInfoSigner {
     }
 }
 
-/// Nix base32 alphabet (omits `e`, `o`, `t`, `u`).
-const NIX32_ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
-
 /// Render a hash as `<algo>:<nix32>`, the form nix uses in fingerprints.
 ///
 /// Accepts SRI (`sha256-<base64>`) and `<algo>:<hex|nix32|base64>` input.
 /// Unrecognised input is returned unchanged.
 fn normalize_hash(hash: &str) -> String {
-    let (algo, digest, is_sri) = if let Some((algo, digest)) = hash.split_once(':') {
-        (algo, digest, false)
-    } else if let Some((algo, digest)) = hash.split_once('-') {
-        (algo, digest, true)
-    } else {
-        return hash.to_owned();
-    };
-
-    let size: usize = match algo {
-        "md5" => 16,
-        "sha1" => 20,
-        "sha256" => 32,
-        "sha512" => 64,
-        _ => return hash.to_owned(),
-    };
-    let nix32_len = (size * 8 - 1) / 5 + 1;
-
-    let bytes = if is_sri || digest.len() == size.div_ceil(3) * 4 {
-        data_encoding::BASE64.decode(digest.as_bytes()).ok()
-    } else if digest.len() == size * 2 {
-        data_encoding::HEXLOWER_PERMISSIVE
-            .decode(digest.as_bytes())
-            .ok()
-    } else if digest.len() == nix32_len && digest.bytes().all(|b| NIX32_ALPHABET.contains(&b)) {
-        return format!("{algo}:{digest}");
-    } else {
-        None
-    };
-
-    match bytes {
-        Some(bytes) if bytes.len() == size => format!("{algo}:{}", nix32_encode(&bytes)),
-        _ => hash.to_owned(),
-    }
-}
-
-/// Encode bytes in nix base32, which reads the input from its last bit.
-fn nix32_encode(bytes: &[u8]) -> String {
-    let len = (bytes.len() * 8 - 1) / 5 + 1;
-    (0..len)
-        .rev()
-        .map(|n| {
-            let b = n * 5;
-            let (i, j) = (b / 8, b % 8);
-            let lo = bytes[i] >> j;
-            let hi = bytes
-                .get(i + 1)
-                .map_or(0, |&next| next.checked_shl((8 - j) as u32).unwrap_or(0));
-            NIX32_ALPHABET[((lo | hi) & 0x1f) as usize] as char
-        })
-        .collect()
+    ekapkgs_nix::hash::parse(hash).map_or_else(
+        || hash.to_owned(),
+        |p| format!("{}:{}", p.algo, ekapkgs_nix::hash::nix32_encode(&p.digest)),
+    )
 }
 
 /// Certificate-based signer that produces CertSignature alongside standard sigs.
@@ -257,6 +208,115 @@ mod tests {
     fn normalize_unknown_hash_unchanged() {
         assert_eq!(normalize_hash("blake3:abc"), "blake3:abc");
     }
+
+    #[test]
+    fn normalize_base64_hash() {
+        assert_eq!(
+            normalize_hash("sha256:Kfq38z2JwPPa59Si5B/CZOEl8BQo5TtA6ZQRFaSn9Dw="),
+            NIX32
+        );
+    }
+
+    #[test]
+    fn normalize_invalid_input_unchanged() {
+        for s in [
+            // `e` is not in the nix32 alphabet.
+            "sha256:0g7llyj1a4clx503pr982kq2bqb4q8gy98nlwzdg7h497prvgyie",
+            // Sets bits beyond 32 bytes.
+            "sha256:zg7llyj1a4clx503pr982kq2bqb4q8gy98nlwzdg7h497prvgyi9",
+            "sha256-not*base64",
+            "sha256:tooshort",
+            "sha256:zz",
+            "no_separator",
+            "",
+        ] {
+            assert_eq!(normalize_hash(s), s);
+        }
+    }
+
+    /// The implementation `normalize_hash` replaced, kept to check the two
+    /// agree.
+    fn legacy_normalize_hash(hash: &str) -> String {
+        const NIX32_ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+        let (algo, digest, is_sri) = if let Some((algo, digest)) = hash.split_once(':') {
+            (algo, digest, false)
+        } else if let Some((algo, digest)) = hash.split_once('-') {
+            (algo, digest, true)
+        } else {
+            return hash.to_owned();
+        };
+        let size: usize = match algo {
+            "md5" => 16,
+            "sha1" => 20,
+            "sha256" => 32,
+            "sha512" => 64,
+            _ => return hash.to_owned(),
+        };
+        let nix32_len = (size * 8 - 1) / 5 + 1;
+        let bytes = if is_sri || digest.len() == size.div_ceil(3) * 4 {
+            data_encoding::BASE64.decode(digest.as_bytes()).ok()
+        } else if digest.len() == size * 2 {
+            data_encoding::HEXLOWER_PERMISSIVE
+                .decode(digest.as_bytes())
+                .ok()
+        } else if digest.len() == nix32_len && digest.bytes().all(|b| NIX32_ALPHABET.contains(&b)) {
+            return format!("{algo}:{digest}");
+        } else {
+            None
+        };
+        match bytes {
+            Some(bytes) if bytes.len() == size => {
+                format!("{algo}:{}", ekapkgs_nix::hash::nix32_encode(&bytes))
+            },
+            _ => hash.to_owned(),
+        }
+    }
+
+    #[test]
+    fn normalize_matches_legacy_implementation() {
+        let mut inputs: Vec<String> = [
+            SRI,
+            NIX32,
+            "sha256:29fab7f33d89c0f3dae7d4a2e41fc264e125f01428e53b40e9941115a4a7f43c",
+            "sha256:29FAB7F33D89C0F3DAE7D4A2E41FC264E125F01428E53B40E9941115A4A7F43C",
+            "sha256:Kfq38z2JwPPa59Si5B/CZOEl8BQo5TtA6ZQRFaSn9Dw=",
+            "sha256:0g7llyj1a4clx503pr982kq2bqb4q8gy98nlwzdg7h497prvgyie",
+            "sha256-not*base64",
+            "sha256-",
+            "sha256:",
+            "blake3:abc",
+            "no_separator",
+            "",
+        ]
+        .map(String::from)
+        .to_vec();
+        // Every algorithm in every encoding, from a few digests.
+        for (algo, size) in [("md5", 16), ("sha1", 20), ("sha256", 32), ("sha512", 64)] {
+            for seed in 0..8u8 {
+                let bytes: Vec<u8> = (0..size)
+                    .map(|i| {
+                        (i as u8)
+                            .wrapping_mul(37)
+                            .wrapping_add(seed.wrapping_mul(101))
+                    })
+                    .collect();
+                let nix32 = ekapkgs_nix::hash::nix32_encode(&bytes);
+                inputs.push(format!("{algo}:{nix32}"));
+                inputs.push(format!("{algo}:{}", data_encoding::HEXLOWER.encode(&bytes)));
+                inputs.push(format!("{algo}:{}", data_encoding::BASE64.encode(&bytes)));
+                inputs.push(format!("{algo}-{}", data_encoding::BASE64.encode(&bytes)));
+                // Every first character, including ones that overflow.
+                for c in NIX32_CHARS.chars() {
+                    inputs.push(format!("{algo}:{c}{}", &nix32[1..]));
+                }
+            }
+        }
+        for s in &inputs {
+            assert_eq!(normalize_hash(s), legacy_normalize_hash(s), "{s}");
+        }
+    }
+
+    const NIX32_CHARS: &str = "0123456789abcdfghijklmnpqrsvwxyze";
 
     #[test]
     fn fingerprint_matches_nix_format() {

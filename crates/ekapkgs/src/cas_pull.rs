@@ -4,27 +4,42 @@
 //! chunks, reassembles NARs locally, and imports into the nix store.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 
+use data_encoding::HEXLOWER;
 use ekapkgs_nix::nar::write_nar_streaming;
+use ekapkgs_nix::store::store_path_hash;
 use ekapkgs_protocol::ekapkgs::v1::{B3Digest, ChunkDownload, PathManifestEntry};
 use futures::StreamExt;
 
 use crate::chunk_store::ChunkStore;
 
+/// Evict from the local chunk cache once it grows past this size.
+const MAX_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
+
+/// Evict down to this size (80% of the cap).
+const EVICT_TARGET_BYTES: u64 = MAX_CACHE_BYTES * 4 / 5;
+
 /// Attempt a CAS-based pull for the given paths.
 ///
-/// Returns `Ok(true)` if the CAS pull succeeded and all paths were imported.
-/// Returns `Ok(false)` if the server does not support chunk-level negotiation,
-/// or if some paths could not be reassembled (the caller should fall back to
-/// NAR streaming or HTTP downloads, which skip paths already imported here).
-/// Returns `Err` on actual failures.
+/// Returns the hashes of the `available` paths that were not imported:
+/// all of them if the server does not support chunk-level negotiation or
+/// has no CAS data, otherwise those that could not be reassembled. The
+/// caller fetches those with NAR streaming or HTTP downloads. Returns
+/// `Err` on actual failures.
 pub async fn cas_pull(
+    client: &mut crate::negotiate::Client,
     server_url: &str,
     want_hashes: Vec<String>,
     have_hashes: Vec<String>,
     available: &[PathManifestEntry],
     max_parallel: usize,
-) -> color_eyre::Result<bool> {
+) -> color_eyre::Result<HashSet<String>> {
+    let mut not_imported: HashSet<String> = available
+        .iter()
+        .filter_map(|e| store_path_hash(&e.store_path).map(str::to_owned))
+        .collect();
+
     // 1. Open the client-side chunk store.
     let store = ChunkStore::open()?;
 
@@ -38,7 +53,7 @@ pub async fn cas_pull(
 
     // 3. Negotiate chunks with the server.
     let response =
-        match crate::negotiate::negotiate_chunks(server_url, want_hashes, have_hashes, have_chunks)
+        match crate::negotiate::negotiate_chunks(client, want_hashes, have_hashes, have_chunks)
             .await
         {
             Ok(r) => r,
@@ -46,7 +61,7 @@ pub async fn cas_pull(
                 // If the server doesn't support NegotiateChunks, signal fallback.
                 if let Some(status) = e.downcast_ref::<tonic::Status>() {
                     if status.code() == tonic::Code::Unimplemented {
-                        return Ok(false);
+                        return Ok(not_imported);
                     }
                 }
                 return Err(e);
@@ -55,13 +70,13 @@ pub async fn cas_pull(
 
     if response.path_mappings.is_empty() {
         // Server returned no CAS data — nothing to do via CAS.
-        return Ok(false);
+        return Ok(not_imported);
     }
 
     // 4. Index directory and file-chunk metadata from the response.
     store.index_response(&response)?;
 
-    // 5. Download missing chunks in parallel.
+    // 5. Download missing chunks in parallel, storing each as it arrives.
     //
     // With a bloom filter, the server leaves out chunks that hit a false
     // positive even though we don't have them. Find those from the
@@ -88,54 +103,17 @@ pub async fn cas_pull(
         let http_client = reqwest::Client::new();
         let base_url = server_url.trim_end_matches('/');
 
-        let results = futures::stream::iter(to_download.iter())
-            .map(|chunk| {
-                let client = http_client.clone();
-                let base = base_url.to_owned();
-                let url = chunk.url.clone();
-                let size = chunk.size;
-                let expected_digest = chunk
-                    .digest
-                    .as_ref()
-                    .map(|d| d.digest.clone())
-                    .unwrap_or_default();
-                async move {
-                    let chunk_url = format!("{base}/{url}");
-                    let resp = client.get(&chunk_url).send().await?;
+        let mut downloads = futures::stream::iter(to_download.iter())
+            .map(|chunk| download_chunk(&http_client, base_url, chunk))
+            .buffer_unordered(max_parallel.max(1));
 
-                    if !resp.status().is_success() {
-                        return Err(color_eyre::eyre::eyre!(
-                            "chunk download failed: {} {}",
-                            resp.status(),
-                            chunk_url,
-                        ));
-                    }
-
-                    let data = resp.bytes().await?;
-
-                    // Verify blake3 digest.
-                    let actual_hash = blake3::hash(&data);
-                    if actual_hash.as_bytes() != expected_digest.as_slice() {
-                        return Err(color_eyre::eyre::eyre!("chunk digest mismatch for {url}"));
-                    }
-
-                    let digest: [u8; 32] = expected_digest
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| color_eyre::eyre::eyre!("invalid digest length"))?;
-
-                    Ok::<_, color_eyre::Report>((digest, data.to_vec(), size))
-                }
-            })
-            .buffer_unordered(max_parallel)
-            .collect::<Vec<_>>()
-            .await;
-
+        let mut stored = Vec::with_capacity(missing_count);
         let mut any_failed = false;
-        for result in results {
+        while let Some(result) = downloads.next().await {
             match result {
                 Ok((digest, data, size)) => {
-                    store.store_chunk(&digest, &data)?;
+                    store.write_chunk_file(&digest, &data)?;
+                    stored.push((digest, data.len() as u64));
                     bar.inc(size);
                 },
                 Err(e) => {
@@ -144,52 +122,40 @@ pub async fn cas_pull(
                 },
             }
         }
+        store.record_chunks(&stored)?;
 
         bar.finish_and_clear();
 
         if any_failed {
-            tracing::warn!("Some chunks failed to download, falling back to NAR streaming");
-            return Ok(false);
+            tracing::warn!(
+                "Some chunks failed to download; paths that need them will fall back to NAR \
+                 streaming"
+            );
         }
     } else {
         tracing::info!("All chunks already available locally");
     }
 
     // 6. Reassemble NARs and stage for import.
-    let staging_dir = tempfile::tempdir()?;
-    let nar_dir = staging_dir.path().join("nar");
-    tokio::fs::create_dir_all(&nar_dir).await?;
+    let staging = crate::download::Staging::new().await?;
+    let entry_by_hash: HashMap<&str, &PathManifestEntry> =
+        crate::download::entries_by_hash(available);
 
-    tokio::fs::write(
-        staging_dir.path().join("nix-cache-info"),
-        "StoreDir: /nix/store\n",
-    )
-    .await?;
-
-    let entry_by_hash: HashMap<&str, &PathManifestEntry> = available
-        .iter()
-        .filter_map(|e| {
-            let hash = e.store_path.rsplit('/').next()?.split('-').next()?;
-            Some((hash, e))
-        })
-        .collect();
-
-    let mut reassembled = 0u64;
+    let mut reassembled = Vec::new();
     let mut skipped = 0u64;
     let reassembly_bar =
         ekapkgs_ui::progress::item_bar(response.path_mappings.len() as u64, "paths");
 
     for mapping in &response.path_mappings {
         let hash = &mapping.store_path_hash;
+        reassembly_bar.inc(1);
         let Some(root_node) = &mapping.root_node else {
             skipped += 1;
-            reassembly_bar.inc(1);
             continue;
         };
         let Some(entry) = entry_by_hash.get(hash.as_str()) else {
             tracing::warn!("No manifest entry for CAS path {hash}, skipping");
             skipped += 1;
-            reassembly_bar.inc(1);
             continue;
         };
 
@@ -198,65 +164,75 @@ pub async fn cas_pull(
             Ok(valid) => valid,
             Err(e) => {
                 tracing::warn!("Skipping CAS path {hash}: {e}");
-                reassembly_bar.inc(1);
                 continue;
             },
         };
 
-        let nar_bytes = {
-            let mut buf = Vec::new();
-            match write_nar_streaming(&mut buf, root_node, &store) {
-                Ok(()) => buf,
-                Err(e) => {
-                    tracing::warn!("NAR reassembly failed for {hash}: {e}");
-                    skipped += 1;
-                    reassembly_bar.inc(1);
-                    continue;
-                },
-            }
+        // Write the NAR straight to the staging file, hashing as it goes.
+        let nar_path = valid.nar_path(staging.path());
+        let written = std::fs::create_dir_all(staging.path().join("nar"))
+            .and_then(|()| std::fs::File::create(&nar_path))
+            .map_err(color_eyre::Report::from)
+            .and_then(|file| {
+                let mut w = HashingWriter::new(std::io::BufWriter::new(file));
+                write_nar_streaming(&mut w, root_node, &store)?;
+                Ok(w.finish()?)
+            });
+        let digest = match written {
+            Ok(digest) => digest,
+            Err(e) => {
+                tracing::warn!("NAR reassembly failed for {hash}: {e}");
+                let _ = std::fs::remove_file(&nar_path);
+                skipped += 1;
+                continue;
+            },
         };
 
         // Verify the reassembled NAR hash matches the expected hash from the
         // manifest. This catches corrupted chunks, incorrect file-chunk
         // mappings, or any other reassembly errors.
-        if !verify_nar_hash(&nar_bytes, &entry.nar_hash) {
+        if !nar_hash_matches(&digest, &entry.nar_hash) {
             tracing::warn!(
                 "NAR hash mismatch for {hash} after CAS reassembly, skipping (will fall back)"
             );
+            let _ = std::fs::remove_file(&nar_path);
             skipped += 1;
-            reassembly_bar.inc(1);
             continue;
         }
 
-        valid.stage(staging_dir.path(), &nar_bytes).await?;
-
-        reassembled += 1;
-        reassembly_bar.inc(1);
+        valid.stage_narinfo(staging.path()).await?;
+        reassembled.push((hash.as_str(), root_node));
     }
 
     reassembly_bar.finish_and_clear();
 
-    if reassembled == 0 {
-        return Ok(false);
+    if reassembled.is_empty() {
+        return Ok(not_imported);
     }
 
     // 7. Import into the nix store.
-    tracing::info!("Importing {reassembled} paths into store...");
-    ekapkgs_nix::store::import_from_local_cache(staging_dir.path())?;
-
-    // 8. Record CAS path mappings for future chunk inventory.
-    for mapping in &response.path_mappings {
-        if let Some(root_node) = &mapping.root_node {
-            let _ = store.record_cas_path(&mapping.store_path_hash, root_node);
-        }
+    tracing::info!("Importing {} paths into store...", reassembled.len());
+    staging.import()?;
+    for (hash, _) in &reassembled {
+        not_imported.remove(*hash);
     }
 
-    // 9. Evict old chunks if the local store exceeds the size limit.
-    const DEFAULT_MAX_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
-    let target = DEFAULT_MAX_CACHE_BYTES * 4 / 5; // evict to 80%
-    if let Ok(freed) = store.evict_to_size(target) {
-        if freed > 0 {
-            tracing::info!("Evicted {freed} bytes from local chunk cache");
+    // 8. Record CAS path mappings for future chunk inventory.
+    if let Err(e) = store.record_cas_paths(reassembled.iter().copied()) {
+        tracing::debug!("Could not record CAS paths: {e}");
+    }
+
+    // 9. Evict old chunks once the local store exceeds the size limit.
+    if store
+        .total_chunk_bytes()
+        .is_ok_and(|total| total > MAX_CACHE_BYTES)
+    {
+        match store.evict_to_size(EVICT_TARGET_BYTES) {
+            Ok(freed) if freed > 0 => {
+                tracing::info!("Evicted {freed} bytes from local chunk cache");
+            },
+            Ok(_) => {},
+            Err(e) => tracing::debug!("Chunk cache eviction failed: {e}"),
         }
     }
 
@@ -264,17 +240,85 @@ pub async fn cas_pull(
         tracing::warn!(
             "{skipped} paths could not be reassembled from CAS chunks, falling back for them"
         );
-        return Ok(false);
     }
-    Ok(true)
+    Ok(not_imported)
 }
 
-/// Verify that the sha256 hash of `nar_bytes` matches the expected
-/// `nar_hash`, in any encoding nix uses (`sha256:<nix32|hex|base64>` or SRI).
+/// Download one chunk and check its blake3 digest.
+async fn download_chunk(
+    client: &reqwest::Client,
+    base_url: &str,
+    chunk: &ChunkDownload,
+) -> color_eyre::Result<([u8; 32], axum::body::Bytes, u64)> {
+    let digest = chunk
+        .digest
+        .as_ref()
+        .and_then(B3Digest::to_array)
+        .ok_or_else(|| color_eyre::eyre::eyre!("invalid digest length for {}", chunk.url))?;
+
+    let chunk_url = format!("{base_url}/{}", chunk.url);
+    let resp = client.get(&chunk_url).send().await?;
+    if !resp.status().is_success() {
+        return Err(color_eyre::eyre::eyre!(
+            "chunk download failed: {} {}",
+            resp.status(),
+            chunk_url,
+        ));
+    }
+
+    let data = resp.bytes().await?;
+    if blake3::hash(&data).as_bytes() != &digest {
+        return Err(color_eyre::eyre::eyre!(
+            "chunk digest mismatch for {}",
+            chunk.url
+        ));
+    }
+
+    Ok((digest, data, chunk.size))
+}
+
+/// A writer that computes the sha256 of everything written through it.
+struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: sha2::Sha256,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        use sha2::Digest;
+        Self {
+            inner,
+            hasher: sha2::Sha256::new(),
+        }
+    }
+
+    /// Flush the inner writer and return the digest.
+    fn finish(mut self) -> std::io::Result<Vec<u8>> {
+        use sha2::Digest;
+        self.inner.flush()?;
+        Ok(self.hasher.finalize().to_vec())
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Whether `sha256` (a raw digest) matches the expected `nar_hash`, in any
+/// encoding nix uses (`sha256:<nix32|hex|base64>` or SRI).
 ///
 /// Fails closed: an unparseable hash or a non-sha256 algorithm is a mismatch,
 /// so the path falls back to a download that nix verifies itself.
-fn verify_nar_hash(nar_bytes: &[u8], expected: &str) -> bool {
+fn nar_hash_matches(sha256: &[u8], expected: &str) -> bool {
     let Some(expected) = ekapkgs_nix::hash::parse(expected) else {
         tracing::warn!("Unrecognised NAR hash {expected:?}, not trusting CAS reassembly");
         return false;
@@ -283,9 +327,14 @@ fn verify_nar_hash(nar_bytes: &[u8], expected: &str) -> bool {
         tracing::warn!("Unsupported NAR hash algorithm {}", expected.algo);
         return false;
     }
+    sha256 == expected.digest.as_slice()
+}
 
+/// Verify that the sha256 hash of `nar_bytes` matches `expected`.
+#[cfg(test)]
+fn verify_nar_hash(nar_bytes: &[u8], expected: &str) -> bool {
     use sha2::Digest;
-    sha2::Sha256::digest(nar_bytes).as_slice() == expected.digest.as_slice()
+    nar_hash_matches(sha2::Sha256::digest(nar_bytes).as_slice(), expected)
 }
 
 /// Chunks the reassembly needs that we neither have nor were told to
@@ -302,24 +351,20 @@ fn omitted_chunks(
     let mut seen: HashSet<[u8; 32]> = response
         .missing_chunks
         .iter()
-        .filter_map(|c| c.digest.as_ref()?.digest.as_slice().try_into().ok())
+        .filter_map(|c| c.digest.as_ref()?.to_array())
         .collect();
     let mut out = Vec::new();
     for chunk in response.file_chunk_mappings.iter().flat_map(|m| &m.chunks) {
-        let Some(digest) = chunk.digest.as_ref() else {
-            continue;
-        };
-        let Ok(d) = <[u8; 32]>::try_from(digest.digest.as_slice()) else {
+        let Some(d) = chunk.digest.as_ref().and_then(B3Digest::to_array) else {
             continue;
         };
         if have.contains(&d) || !seen.insert(d) {
             continue;
         }
-        let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
         out.push(ChunkDownload {
-            digest: Some(B3Digest { digest: d.to_vec() }),
+            digest: Some(B3Digest::from(d)),
             size: chunk.size,
-            url: format!("cas/chunk/{hex}"),
+            url: format!("cas/chunk/{}", HEXLOWER.encode(&d)),
         });
     }
     out
@@ -403,7 +448,7 @@ mod tests {
         use sha2::Digest;
         let nar = b"nix-archive-1 test";
         let digest = sha2::Sha256::digest(nar);
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let hex = HEXLOWER.encode(&digest);
         let nix32 = ekapkgs_nix::hash::nix32_encode(&digest);
         let sri = format!("sha256-{}", data_encoding::BASE64.encode(digest.as_slice()));
 

@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use ekapkgs_nix::installable::Installable;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -22,12 +23,7 @@ pub struct StorePathEntry {
 impl StorePathIndex {
     /// Path to the index file.
     fn index_path() -> color_eyre::Result<PathBuf> {
-        let cache_dir = directories::ProjectDirs::from("", "", "ekapkgs")
-            .map(|d| d.cache_dir().to_path_buf())
-            .unwrap_or_else(|| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-                PathBuf::from(home).join(".cache/ekapkgs")
-            });
+        let cache_dir = crate::dirs::cache_dir();
         std::fs::create_dir_all(&cache_dir)?;
         Ok(cache_dir.join("store-paths.db"))
     }
@@ -104,6 +100,35 @@ impl StorePathIndex {
                 store_path: store_path.to_owned(),
             },
         );
+    }
+}
+
+/// Populate the store path index from the closure of a built store path.
+/// Called after a successful `system switch` / `home switch` (and their
+/// `update`s).
+pub fn populate_store_path_index(store_path: &str) {
+    let inst = Installable::new(store_path);
+    match ekapkgs_nix::store::closure_path_info(&inst) {
+        Ok(entries) => {
+            let paths: Vec<String> = entries.into_iter().map(|e| e.path).collect();
+            match StorePathIndex::load() {
+                Ok(mut index) => {
+                    index.populate_from_closure(&paths);
+                    if let Err(e) = index.save() {
+                        tracing::warn!("Failed to save store path index: {e}");
+                    } else {
+                        tracing::info!(
+                            "Updated store path index ({} entries)",
+                            index.entries.len()
+                        );
+                    }
+                },
+                Err(e) => tracing::warn!("Failed to load store path index: {e}"),
+            }
+        },
+        Err(e) => {
+            tracing::debug!("Could not populate store path index: {e}");
+        },
     }
 }
 

@@ -34,184 +34,47 @@ pub struct NarDirectoryEntry {
 
 // --- Parsing ---
 
-/// A cursor over a byte slice for reading NAR fields.
-struct NarReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> NarReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    /// Read a 64-bit little-endian integer.
-    fn read_u64(&mut self) -> color_eyre::Result<u64> {
-        ensure!(
-            self.pos + 8 <= self.data.len(),
-            "unexpected EOF reading u64 at offset {}",
-            self.pos
-        );
-        let val = u64::from_le_bytes(self.data[self.pos..self.pos + 8].try_into()?);
-        self.pos += 8;
-        Ok(val)
-    }
-
-    /// Read a NAR string (length-prefixed, padded to 8-byte alignment).
-    fn read_str(&mut self) -> color_eyre::Result<&'a [u8]> {
-        let len = self.read_u64()? as usize;
-        ensure!(
-            self.pos + len <= self.data.len(),
-            "unexpected EOF reading string of length {len} at offset {}",
-            self.pos
-        );
-        let s = &self.data[self.pos..self.pos + len];
-        self.pos += len;
-        // Skip padding to 8-byte alignment.
-        let pad = (8 - (len % 8)) % 8;
-        self.pos += pad;
-        Ok(s)
-    }
-
-    /// Read a NAR string and expect it to match a specific value.
-    fn expect_str(&mut self, expected: &str) -> color_eyre::Result<()> {
-        let s = self.read_str()?;
-        ensure!(
-            s == expected.as_bytes(),
-            "expected {:?}, got {:?} at offset {}",
-            expected,
-            String::from_utf8_lossy(s),
-            self.pos
-        );
-        Ok(())
-    }
-
-    /// Read a NAR string and return it as a UTF-8 String.
-    fn read_string(&mut self) -> color_eyre::Result<String> {
-        let s = self.read_str()?;
-        Ok(String::from_utf8(s.to_vec())?)
-    }
-
-    fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.pos)
-    }
-}
-
 /// Parse a NAR archive from bytes into a `NarNode` tree.
-pub fn parse_nar(data: &[u8]) -> color_eyre::Result<NarNode> {
-    let mut reader = NarReader::new(data);
-    reader.expect_str("nix-archive-1")?;
-    let node = parse_nar_obj(&mut reader)?;
-    // Allow trailing data (some NARs may have padding).
-    Ok(node)
+///
+/// Holds every file's contents in memory; use [`parse_nar_stream`] with
+/// a [`NarVisitor`] for large NARs. Bytes after the root object are
+/// ignored.
+pub fn parse_nar(mut data: &[u8]) -> color_eyre::Result<NarNode> {
+    parse_nar_stream(&mut data, &mut TreeBuilder)
 }
 
-fn parse_nar_obj(reader: &mut NarReader<'_>) -> color_eyre::Result<NarNode> {
-    reader.expect_str("(")?;
-    reader.expect_str("type")?;
-    let type_str = reader.read_string()?;
+/// A [`NarVisitor`] that builds a [`NarNode`] tree, reading file contents
+/// into memory.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TreeBuilder;
 
-    let node = match type_str.as_str() {
-        "regular" => parse_regular(reader)?,
-        "directory" => parse_directory(reader)?,
-        "symlink" => parse_symlink(reader)?,
-        other => bail!("unknown NAR node type: {other:?}"),
-    };
+impl NarVisitor for TreeBuilder {
+    type Node = NarNode;
 
-    reader.expect_str(")")?;
-    Ok(node)
-}
-
-fn parse_regular(reader: &mut NarReader<'_>) -> color_eyre::Result<NarNode> {
-    let mut executable = false;
-    // Read fields — could be "executable" then "contents", just "contents",
-    // or neither (empty file with no contents field — closing ")" follows
-    // immediately).
-    loop {
-        let field = reader.read_string()?;
-        match field.as_str() {
-            "executable" => {
-                // The value is always an empty string.
-                reader.read_str()?;
-                executable = true;
-            },
-            "contents" => {
-                let data = reader.read_str()?.to_vec();
-                return Ok(NarNode::Regular { executable, data });
-            },
-            ")" => {
-                // Empty file with no contents field. Rewind past the ")"
-                // so the outer parse_nar_obj can consume it.
-                // A ")" string is: 8 bytes (length=1) + 1 byte + 7 pad = 16 bytes.
-                reader.pos -= 16;
-                return Ok(NarNode::Regular {
-                    executable,
-                    data: Vec::new(),
-                });
-            },
-            other => bail!("unexpected field in regular file: {other:?}"),
-        }
-    }
-}
-
-fn parse_directory(reader: &mut NarReader<'_>) -> color_eyre::Result<NarNode> {
-    let mut entries = Vec::new();
-
-    loop {
-        // Peek: next string is either "entry" or ")" (end of directory).
-        if reader.remaining() < 8 {
-            break;
-        }
-
-        // Read the next string to see if it's "entry" or we're at the end.
-        let token = reader.read_string()?;
-        match token.as_str() {
-            "entry" => {
-                reader.expect_str("(")?;
-                reader.expect_str("name")?;
-                let name = reader.read_string()?;
-                reader.expect_str("node")?;
-                let node = parse_nar_obj(reader)?;
-                reader.expect_str(")")?;
-                entries.push(NarDirectoryEntry { name, node });
-            },
-            ")" => {
-                // End of directory — but the outer parse_nar_obj will also
-                // try to read ")". We need to signal that we already consumed it.
-                // Restructure: the directory parser should NOT consume the final ")".
-                // However, we already read the token. So we need to detect this.
-                //
-                // Actually, looking at the format more carefully:
-                // directory = str("(") str("type") str("directory") entries* str(")")
-                // where entries = str("entry") str("(") ... str(")")
-                //
-                // So the ")" here IS the directory's closing paren, and the outer
-                // parse_nar_obj also expects ")". This means we consumed the paren
-                // that the outer function needs.
-                //
-                // Fix: Don't consume the ")" here. Instead, peek. But our reader
-                // doesn't support peeking. Let's restructure by having the directory
-                // parser NOT read the final closing paren — instead, it returns when
-                // it finds a ")" token (but doesn't consume it).
-                //
-                // Since we already consumed it, we need to "unread" it.
-                // The simplest fix: rewind the reader position.
-                //
-                // A ")" string is encoded as: 8 bytes (int 1) + 1 byte (")") + 7 pad = 16 bytes.
-                reader.pos -= 16; // Rewind past the ")" string we just consumed.
-                break;
-            },
-            other => bail!("unexpected token in directory: {other:?}"),
-        }
+    fn regular(
+        &mut self,
+        executable: bool,
+        len: u64,
+        contents: &mut dyn std::io::Read,
+    ) -> color_eyre::Result<NarNode> {
+        // `len` comes from the NAR; cap the up-front allocation.
+        let mut data = Vec::with_capacity(usize::try_from(len).unwrap_or(0).min(1 << 20));
+        contents.read_to_end(&mut data)?;
+        Ok(NarNode::Regular { executable, data })
     }
 
-    Ok(NarNode::Directory { entries })
-}
+    fn symlink(&mut self, target: String) -> color_eyre::Result<NarNode> {
+        Ok(NarNode::Symlink { target })
+    }
 
-fn parse_symlink(reader: &mut NarReader<'_>) -> color_eyre::Result<NarNode> {
-    reader.expect_str("target")?;
-    let target = reader.read_string()?;
-    Ok(NarNode::Symlink { target })
+    fn directory(&mut self, entries: Vec<(String, NarNode)>) -> color_eyre::Result<NarNode> {
+        Ok(NarNode::Directory {
+            entries: entries
+                .into_iter()
+                .map(|(name, node)| NarDirectoryEntry { name, node })
+                .collect(),
+        })
+    }
 }
 
 // --- Streaming parsing ---
@@ -416,10 +279,7 @@ pub fn write_nar(node: &NarNode) -> Vec<u8> {
 }
 
 /// Write a `NarNode` tree in NAR format to any writer.
-///
-/// This avoids materializing the entire NAR in memory when the writer is
-/// something other than a `Vec<u8>` (e.g., a file, a streaming HTTP body).
-pub fn write_nar_to<W: std::io::Write>(w: &mut W, node: &NarNode) {
+fn write_nar_to<W: std::io::Write>(w: &mut W, node: &NarNode) {
     write_str_to(w, "nix-archive-1");
     write_nar_obj_to(w, node);
 }
@@ -543,11 +403,9 @@ fn write_cas_node_streaming<W: std::io::Write>(
                 .digest
                 .as_ref()
                 .ok_or_else(|| color_eyre::eyre::eyre!("CaFileNode missing digest"))?;
-            let file_digest: [u8; 32] = digest
-                .digest
-                .as_slice()
-                .try_into()
-                .map_err(|_| color_eyre::eyre::eyre!("invalid digest length"))?;
+            let file_digest = digest
+                .to_array()
+                .ok_or_else(|| color_eyre::eyre::eyre!("invalid digest length"))?;
 
             write_str_to(w, "regular");
             if file.executable {
@@ -572,11 +430,9 @@ fn write_cas_node_streaming<W: std::io::Write>(
                 .digest
                 .as_ref()
                 .ok_or_else(|| color_eyre::eyre::eyre!("CaDirectoryNode missing digest"))?;
-            let dir_digest: [u8; 32] = digest
-                .digest
-                .as_slice()
-                .try_into()
-                .map_err(|_| color_eyre::eyre::eyre!("invalid digest length"))?;
+            let dir_digest = digest
+                .to_array()
+                .ok_or_else(|| color_eyre::eyre::eyre!("invalid digest length"))?;
 
             write_str_to(w, "directory");
             let ca_dir = reader.load_directory(&dir_digest)?;
@@ -609,38 +465,6 @@ fn write_cas_node_streaming<W: std::io::Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Rebuilds a `NarNode` tree through the streaming parser.
-    struct TreeBuilder;
-
-    impl NarVisitor for TreeBuilder {
-        type Node = NarNode;
-
-        fn regular(
-            &mut self,
-            executable: bool,
-            len: u64,
-            contents: &mut dyn std::io::Read,
-        ) -> color_eyre::Result<NarNode> {
-            let mut data = Vec::new();
-            contents.read_to_end(&mut data)?;
-            assert_eq!(data.len() as u64, len);
-            Ok(NarNode::Regular { executable, data })
-        }
-
-        fn symlink(&mut self, target: String) -> color_eyre::Result<NarNode> {
-            Ok(NarNode::Symlink { target })
-        }
-
-        fn directory(&mut self, entries: Vec<(String, NarNode)>) -> color_eyre::Result<NarNode> {
-            Ok(NarNode::Directory {
-                entries: entries
-                    .into_iter()
-                    .map(|(name, node)| NarDirectoryEntry { name, node })
-                    .collect(),
-            })
-        }
-    }
 
     fn sample_tree() -> NarNode {
         NarNode::Directory {
@@ -798,7 +622,7 @@ mod tests {
     #[test]
     fn roundtrip_symlink() {
         let node = NarNode::Symlink {
-            target: "/nix/store/abc123-target".to_string(),
+            target: "/nix/store/abc123-target".to_owned(),
         };
         let nar = write_nar(&node);
         let parsed = parse_nar(&nar).unwrap();
@@ -820,23 +644,23 @@ mod tests {
         let node = NarNode::Directory {
             entries: vec![
                 NarDirectoryEntry {
-                    name: "a.txt".to_string(),
+                    name: "a.txt".to_owned(),
                     node: NarNode::Regular {
                         executable: false,
                         data: b"file a".to_vec(),
                     },
                 },
                 NarDirectoryEntry {
-                    name: "b.sh".to_string(),
+                    name: "b.sh".to_owned(),
                     node: NarNode::Regular {
                         executable: true,
                         data: b"#!/bin/sh\n".to_vec(),
                     },
                 },
                 NarDirectoryEntry {
-                    name: "link".to_string(),
+                    name: "link".to_owned(),
                     node: NarNode::Symlink {
-                        target: "a.txt".to_string(),
+                        target: "a.txt".to_owned(),
                     },
                 },
             ],
@@ -851,10 +675,10 @@ mod tests {
         let node = NarNode::Directory {
             entries: vec![
                 NarDirectoryEntry {
-                    name: "bin".to_string(),
+                    name: "bin".to_owned(),
                     node: NarNode::Directory {
                         entries: vec![NarDirectoryEntry {
-                            name: "hello".to_string(),
+                            name: "hello".to_owned(),
                             node: NarNode::Regular {
                                 executable: true,
                                 data: b"ELF binary".to_vec(),
@@ -863,10 +687,10 @@ mod tests {
                     },
                 },
                 NarDirectoryEntry {
-                    name: "lib".to_string(),
+                    name: "lib".to_owned(),
                     node: NarNode::Directory {
                         entries: vec![NarDirectoryEntry {
-                            name: "libfoo.so".to_string(),
+                            name: "libfoo.so".to_owned(),
                             node: NarNode::Regular {
                                 executable: false,
                                 data: b"shared library".to_vec(),

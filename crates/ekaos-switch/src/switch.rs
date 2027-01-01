@@ -174,7 +174,7 @@ pub(crate) fn activate(
     }
     let journal = Journal::new(&run_dir, dry);
 
-    let active = manager.active_units()?;
+    let active = manager.active_units(true)?;
     let mut previously_failing = BTreeSet::new();
     for (unit, state) in &active {
         if is_failing(manager, unit, state)? {
@@ -357,7 +357,8 @@ pub(crate) fn activate(
     // Failures are only seen once systemd has had a moment, so wait for the
     // bus to go quiet first. This is a race by nature.
     manager.settle();
-    for (unit, state) in manager.active_units()? {
+    // Only the states are needed now, not where the units were loaded from.
+    for (unit, state) in manager.active_units(false)? {
         if is_failing(manager, &unit, &state)? {
             outcome.failed_units.push(unit);
             continue;
@@ -417,15 +418,27 @@ mod tests {
         calls: Vec<String>,
         failing_jobs: Vec<FailedJob>,
         listed: usize,
+        /// `with_fragment_paths` of each `active_units` call.
+        fragment_reads: Vec<bool>,
     }
 
     impl Manager for FakeManager {
-        fn active_units(&mut self) -> Result<BTreeMap<String, UnitState>, Error> {
+        fn active_units(
+            &mut self,
+            with_fragment_paths: bool,
+        ) -> Result<BTreeMap<String, UnitState>, Error> {
             self.listed += 1;
-            Ok(match (&self.after, self.listed) {
+            self.fragment_reads.push(with_fragment_paths);
+            let mut units = match (&self.after, self.listed) {
                 (Some(after), n) if n > 1 => after.clone(),
                 _ => self.units.clone(),
-            })
+            };
+            if !with_fragment_paths {
+                for state in units.values_mut() {
+                    state.fragment_path.clear();
+                }
+            }
+            Ok(units)
         }
 
         fn is_active(&mut self, unit: &str) -> Result<bool, Error> {
@@ -613,6 +626,8 @@ mod tests {
         assert_eq!(outcome.failed_units, ["broken.service"]);
         assert!(outcome.previously_failed_units.is_empty());
         assert_eq!(outcome.exit_code(), 4);
+        // Only the listing used for planning reads fragment paths.
+        assert_eq!(manager.fragment_reads, [true, false]);
         // Every list was consumed.
         for list in ["start", "restart", "reload", "activation-reload"] {
             assert!(!tree.paths.run_dir().join(format!("{list}-list")).exists());

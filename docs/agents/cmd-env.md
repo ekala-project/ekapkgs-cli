@@ -16,7 +16,7 @@ Per-directory package and dev shell environments with automatic shell hook activ
 
 ## Dev shell rendering pipeline
 
-`render_dev_env()` in `commands/env.rs`:
+`render_dev_env()` in `commands/env/render.rs`:
 1. For each `[[flakes]]` entry, runs `nix print-dev-env --json {flake}#devShells.{system}.{devshell}`
 2. Parses `PrintDevEnvOutput` (variables + bashFunctions)
 3. Merges results from multiple flakes (PATH concatenated, other vars last-wins, functions unioned)
@@ -26,7 +26,7 @@ Per-directory package and dev shell environments with automatic shell hook activ
 
 ## Shell hook architecture
 
-Three embedded shell hooks (bash, zsh, fish) in `commands/env.rs`. Key functions:
+Three shell hooks (bash, zsh, fish) in `commands/env/hook.{bash,zsh,fish}`, embedded with `include_str!`. Key functions:
 
 - `_ekapkgs_env_hook()` — runs on every prompt/chpwd; walks up directory tree looking for `.ekapkgs-env.toml`; guarded by `_EKAPKGS_ENV_CHILD`, `_EKAPKGS_ENV_SPAWNING`, and `_EKAPKGS_ENV_COOLDOWN` to prevent recursion and re-spawn loops
 - `_ekapkgs_env_activate()` — checks trust, probes for cached dev shell (`_has-devshell`), spawns child shell or falls back to PATH-only; lazy-renders on first activation

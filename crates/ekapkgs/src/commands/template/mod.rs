@@ -50,36 +50,37 @@ pub fn execute(command: TemplateCommand) -> color_eyre::Result<()> {
         let fetcher = url::parse_url(from_url, opts.forge)?;
         info.fetcher = fetcher;
 
-        match &info.fetcher {
+        type FetchMetadata =
+            fn(&str, &str, Option<&str>, &mut ExpressionInfo) -> color_eyre::Result<()>;
+        let forge = match info.fetcher.clone() {
             Fetcher::GitHub {
                 owner,
                 repo,
                 domain,
-            } => {
-                let owner = owner.clone();
-                let repo = repo.clone();
-                let domain = domain.clone();
-                if let Err(e) =
-                    url::fetch_github_metadata(&owner, &repo, domain.as_deref(), &mut info)
-                {
-                    eprintln!("Warning: could not fetch GitHub metadata: {e}");
-                }
-            },
+            } => Some((
+                "GitHub",
+                url::fetch_github_metadata as FetchMetadata,
+                owner,
+                repo,
+                domain,
+            )),
             Fetcher::GitLab {
                 owner,
                 repo,
                 domain,
-            } => {
-                let owner = owner.clone();
-                let repo = repo.clone();
-                let domain = domain.clone();
-                if let Err(e) =
-                    url::fetch_gitlab_metadata(&owner, &repo, domain.as_deref(), &mut info)
-                {
-                    eprintln!("Warning: could not fetch GitLab metadata: {e}");
-                }
-            },
-            Fetcher::Local => {},
+            } => Some((
+                "GitLab",
+                url::fetch_gitlab_metadata as FetchMetadata,
+                owner,
+                repo,
+                domain,
+            )),
+            Fetcher::Local => None,
+        };
+        if let Some((forge, fetch_metadata, owner, repo, domain)) = forge
+            && let Err(e) = fetch_metadata(&owner, &repo, domain.as_deref(), &mut info)
+        {
+            eprintln!("Warning: could not fetch {forge} metadata: {e}");
         }
 
         // Prefetch source hash (and unpacked tree) for any remote fetcher

@@ -58,7 +58,7 @@ pub fn validate_package_name(name: &str, flake: &str) -> color_eyre::Result<()> 
 }
 
 fn open_search_db() -> color_eyre::Result<Option<Connection>> {
-    let dir = crate::commands::search::cache_dir()?;
+    let dir = crate::dirs::index_cache_dir()?;
     let path = dir.join("search.db");
     if !path.exists() {
         return Ok(None);

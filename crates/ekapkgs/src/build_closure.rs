@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ekapkgs_nix::eval::DerivationShowOutput;
 use ekapkgs_nix::installable::Installable;
-use ekapkgs_nix::{NixCommand, eval, store};
+use ekapkgs_nix::{NixCommand, store};
 use ekapkgs_protocol::ekapkgs::v1::PathManifestEntry;
 
 const STORE_DIR: &str = "/nix/store";
@@ -50,26 +50,39 @@ pub fn build_closure_paths(
     let graph = DerivationGraph::from_show(&show);
 
     let rt = tokio::runtime::Runtime::new()?;
+    // Connect on the first query, and reuse the connection for later ones.
+    let mut client = None;
     let planned = plan(
         &graph,
         goal,
         |paths| store::partition_local(paths).map_err(Into::into),
-        |paths| rt.block_on(query_closure(server_url, paths)),
+        |paths| {
+            rt.block_on(async {
+                let client = match &mut client {
+                    Some(client) => client,
+                    None => client.insert(crate::negotiate::connect(server_url).await?),
+                };
+                query_closure(client, paths).await
+            })
+        },
     );
 
     match planned {
         Ok(paths) => Ok(paths),
         Err(e) => {
             tracing::warn!("Could not resolve build closure against cache ({e}), using full graph");
-            eval::derivation_closure_paths(installable).map_err(Into::into)
+            Ok(show.output_paths())
         },
     }
 }
 
 /// Ask the cache for the runtime closure of `paths`.
-async fn query_closure(server_url: &str, paths: &[String]) -> color_eyre::Result<ClosureAnswer> {
+async fn query_closure(
+    client: &mut crate::negotiate::Client,
+    paths: &[String],
+) -> color_eyre::Result<ClosureAnswer> {
     let response =
-        crate::negotiate::negotiate_closure(server_url, store_path_hashes(paths), Vec::new())
+        crate::negotiate::negotiate(client, store::store_path_hashes(paths), Vec::new(), true)
             .await?;
 
     // The response identifies unavailable paths by hash only; recover the
@@ -250,14 +263,6 @@ pub fn plan(
     }
 
     Ok(needed.into_iter().collect())
-}
-
-/// Extract the hash portion of each store path, skipping malformed ones.
-pub fn store_path_hashes(paths: &[String]) -> Vec<String> {
-    paths
-        .iter()
-        .filter_map(|p| store::store_path_hash(p).map(String::from))
-        .collect()
 }
 
 /// Collect the full runtime closure from a closure-expanded negotiate
@@ -489,15 +494,5 @@ mod tests {
             runtime_closure_paths(&roots, &[]),
             vec!["/nix/store/zzz-unknown"]
         );
-    }
-
-    #[test]
-    fn store_path_hashes_extracts_hashes() {
-        let paths = vec![
-            "/nix/store/aaa-hello-2.12".to_owned(),
-            "/nix/store/bbb-glibc".to_owned(),
-        ];
-
-        assert_eq!(store_path_hashes(&paths), vec!["aaa", "bbb"]);
     }
 }

@@ -90,16 +90,16 @@ Two independent compression knobs under `[compression]` in the server config:
 
 Server-side (`api/negotiate.rs`): walks requested paths' Merkle trees and returns root nodes, directory data, file-chunk mappings, and only the chunks the client is missing. Request size capped (10K want, 10K have, 500K have_chunks).
 
-Client-side (`cas_pull.rs`, `chunk_store.rs`): maintains a local chunk store at `~/.cache/ekapkgs/castore/` with SQLite metadata. Downloads missing chunks in parallel with blake3 verification, reassembles NARs, verifies sha256 against narinfo hash, then imports to nix store. Falls back to NAR streaming on failure.
+Client-side (`cas_pull.rs`, `chunk_store.rs`): maintains a local chunk store at `~/.cache/ekapkgs/castore/` with SQLite metadata, trimmed (LRU by path, chunks freed when no kept path reaches them) to 8 GiB once it passes 10 GiB. Downloads missing chunks in parallel with blake3 verification, reassembles NARs, verifies sha256 against narinfo hash, then imports to nix store. Falls back to NAR streaming on failure.
 
 ### 3-tier pull fallback
 
-The client pull command (`commands/cache.rs`) tries in order:
+Every client download (`cache pull`/`warm`, `build`, `run`, prefetch before `system`/`home`/`develop`/`deploy`, and fuse) goes through `prefetch.rs` (`prefetch_paths`, `pull_closure`), which tries in order:
 1. **CAS chunks** — if server has CAS data, negotiate at chunk level
 2. **gRPC streaming** — stream full NARs over `StreamNars` RPC
 3. **HTTP batch** — individual HTTP GET per NAR
 
-Each tier falls back to the next on failure or if the server doesn't support it.
+Each tier passes the paths it could not import to the next, on failure or if the server doesn't support it.
 
 ### Startup integrity and crash recovery
 
@@ -122,7 +122,7 @@ Each step of `CastoreBackend::new`/`open_db` logs at info level: database and WA
 - `server.upload_spool_max_size` (default `"16GiB"`, `"0"` disables) caps spooled bytes across all queued uploads. Past the cap, uploads wait unread again, and a warning says so.
 - `server.upload_request_timeout_secs` (3600) covers every PUT, narinfos included. A narinfo write isn't cancelled by the timeout, so the 30s general budget used to answer 408 for writes that then succeeded.
 - Diagnostics: a failed upload logs one warning with the peer address, the bytes received vs Content-Length, the queue wait, how long the body sat unread, and whether it failed while queued or how far into its ingest. Narinfo writes over 10s log where the time went, and every 408 is logged with its budget. Metrics: `ekapkgs_push_nar_failures_total{reason}`, `ekapkgs_push_queue_wait_seconds`, `ekapkgs_push_uploads_queued`. The HTTP metrics layer wraps the timeout, so 408s show up in `ekapkgs_http_requests_total`. `ekapkgs cache status` shows queued uploads and spool usage.
-- Client (`commands/cache.rs`): the push client sets `TCP_USER_TIMEOUT` to 600s, retries a NAR upload up to 3 times on connection errors and 408/429/502/503/504, and reports the HTTP error rather than the broken pipe `nix-store --dump` dies of when an upload is cut off.
+- Client (`commands/cache/push.rs`): the push client sets `TCP_USER_TIMEOUT` to 600s, retries a NAR upload up to 3 times on connection errors and 408/429/502/503/504, and reports the HTTP error rather than the broken pipe `nix-store --dump` dies of when an upload is cut off.
 
 ### Memory introspection
 
@@ -157,6 +157,8 @@ The tokio runtime uses at most 16 worker threads (`MAX_WORKER_THREADS`; `TOKIO_W
 - `paths_by_access_asc()` for LRU eviction ordering
 - Shared chunks (referenced by multiple paths) are preserved until all referencing paths are evicted
 - The castore GC compares `max_size` against `SUM(chunks.size)`, i.e. deduplicated chunk bytes *before* compression, not disk usage. The filesystem GC uses NAR + narinfo file sizes.
+- The filesystem GC registers paths from a directory scan at startup; paths pushed later are registered by `flush_accesses` when their access update matches no row (it reads `{hash}.narinfo` and calls `register_path`).
+- `evict_path()` unlinks chunk files only after its transaction commits.
 
 ### GC status (`CacheStatus.gc`, `ekapkgs cache status`)
 

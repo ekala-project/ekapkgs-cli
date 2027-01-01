@@ -10,12 +10,15 @@ use std::ffi::OsStr;
 use clap_complete::engine::CompletionCandidate;
 use rusqlite::Connection;
 
+use crate::config::TomlFile;
+use crate::manifest::{HomeScope, PackageManifest, PackageScope, SystemScope};
+
 // ---------------------------------------------------------------------------
 // Package completions (from search index)
 // ---------------------------------------------------------------------------
 
 fn open_search_db() -> Option<Connection> {
-    let dir = crate::commands::search::cache_dir().ok()?;
+    let dir = crate::dirs::index_cache_dir().ok()?;
     let path = dir.join("search.db");
     if !path.exists() {
         return None;
@@ -86,12 +89,12 @@ pub fn complete_packages(current: &OsStr) -> Vec<CompletionCandidate> {
 // Installed package completions (from manifest)
 // ---------------------------------------------------------------------------
 
-/// Complete from installed home packages (for `remove`).
-pub fn complete_home_pkgs(current: &OsStr) -> Vec<CompletionCandidate> {
+/// Complete from the packages in a package manifest.
+fn complete_manifest_pkgs<S: PackageScope>(current: &OsStr) -> Vec<CompletionCandidate> {
     let Some(current) = current.to_str() else {
         return Vec::new();
     };
-    let Ok(manifest) = crate::config::HomePackages::load() else {
+    let Ok(manifest) = PackageManifest::<S>::load() else {
         return Vec::new();
     };
     manifest
@@ -102,20 +105,14 @@ pub fn complete_home_pkgs(current: &OsStr) -> Vec<CompletionCandidate> {
         .collect()
 }
 
+/// Complete from installed home packages (for `remove`).
+pub fn complete_home_pkgs(current: &OsStr) -> Vec<CompletionCandidate> {
+    complete_manifest_pkgs::<HomeScope>(current)
+}
+
 /// Complete from installed system packages (for `remove`).
 pub fn complete_system_pkgs(current: &OsStr) -> Vec<CompletionCandidate> {
-    let Some(current) = current.to_str() else {
-        return Vec::new();
-    };
-    let Ok(manifest) = crate::config::SystemPackages::load() else {
-        return Vec::new();
-    };
-    manifest
-        .packages
-        .iter()
-        .filter(|p| p.name.starts_with(current))
-        .map(|p| CompletionCandidate::new(&p.name))
-        .collect()
+    complete_manifest_pkgs::<SystemScope>(current)
 }
 
 // ---------------------------------------------------------------------------
@@ -153,7 +150,7 @@ pub fn complete_home_svcs(current: &OsStr) -> Vec<CompletionCandidate> {
     let Some(current) = current.to_str() else {
         return Vec::new();
     };
-    let Ok(manifest) = crate::config::HomeServices::load() else {
+    let Ok(manifest) = crate::manifest::HomeServices::load() else {
         return Vec::new();
     };
     manifest

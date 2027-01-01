@@ -128,8 +128,30 @@
 - Build progress monitor with live DAG display
 - Resumable downloads with HTTP Range request support
 
+- `build` and `run` fetch through the same CAS chunk → gRPC stream → HTTP cascade as `cache pull`; they only used HTTP. Each tier passes the paths it could not import to the next
+  - Checking which closure paths are already local takes one `nix path-info --json` call instead of one per path whenever any path was missing
+  - The FUSE layer checks the local store before downloading a library's closure, so dependencies already present are no longer fetched again
+- Delta downloads work: the client dumped `/nix/store/<hash>` (a bare hash, never a valid path) as the delta base, so every delta failed, and on the gRPC stream tier the path was then silently skipped instead of falling back to HTTP
+- The local chunk cache is trimmed back to 8 GiB once it passes 10 GiB, freeing chunks no kept path uses; eviction almost never freed anything. Chunk files are written atomically, so an interrupted write can't leave a truncated chunk behind
+- `substituter` reuses one gRPC connection, caches misses for the same TTL as hits, and streams NARs instead of buffering them twice
+- `cache push` queries path info once for the whole closure instead of 2–4 `nix path-info` calls per path; `--sources-only` evaluates the derivation graph once
+- `home services` units made from a `command` have one directive per line; `ExecStart` swallowed `Restart=on-failure` as an argument and `[Install]` lost `WantedBy=default.target`
+- `status services` reads env services from the project's process-compose file, as `env services status` does
+- `deploy --build-host` no longer downloads the closure into the local store first, and `deploy --dry-run` no longer builds or downloads anything
+- Without `$HOME`-based XDG directories, the config directory falls back to `$HOME/.config/ekapkgs` instead of a relative directory literally named `~`
+- The bash and fish env hooks walk up to the project root without forking `pwd`/`dirname` on every prompt
+- `closure sbom` walks the closure with `builtins.genericClosure`, which is linear and no longer hits Nix's call-depth limit on large closures (metadata was silently dropped); `sbom diff` evaluates both sides in parallel
+- The build progress display redraws at most every 100 ms instead of on every nix log line
+
 ### Server
 
+- `compress-chunks` replaces chunk files; it deleted each recompressed temp file before the rename, so no file changed while the database recorded the new size and level
+- `max_ldm_encoders` limits concurrent long-distance-matching encoders; the permit was released as soon as it was taken
+- The negotiate download plan ignores self-references, so self-referencing paths and everything depending on them are no longer all pushed into the last batch
+- Paths pushed to the filesystem backend after startup are registered for garbage collection
+- Chunk reads, negotiation (closure expansion, signing, delta selection, plan building), narinfo lookups and history writes run on the blocking pool instead of stalling async workers; NAR downloads no longer start a blocking task per 64 KiB
+- The directory listing page no longer shows a stray backslash and `n` before the table header
+- The unbuildable `s3` feature and its AWS dependencies are removed; `type = "s3"` gives a clear error
 - The castore checks a NAR against its narinfo's `NarHash` and `NarSize`, whichever is uploaded first, and rejects the upload on a mismatch; mismatched narinfos used to be kept and served
 - Logs go to stderr, and `-v`/`-q` set the log level
 - A workspace build (`cargo build --workspace`) no longer panics when TLS is configured; it chooses rustls' aws-lc-rs provider explicitly instead of failing because the client also brings in ring
@@ -147,7 +169,6 @@
   - Without allocator stats, shows how much anonymous memory the listed components don't explain
 - Threshold signing requiring k-of-n independent certificate signatures
 - Prometheus metrics endpoint for server observability
-- S3-compatible object storage backend
 - Delta transfers using zstd dictionary compression between NAR versions
 - gRPC NAR streaming for single-connection closure transfer
 - Content-addressed storage backend with chunk-level deduplication

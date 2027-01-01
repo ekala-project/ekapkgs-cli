@@ -138,7 +138,6 @@ pub fn read_snapshots(db_path: &Path) -> color_eyre::Result<Vec<Snapshot>> {
 
 /// Collect the current cache status into a [`Snapshot`].
 fn collect_snapshot(state: &AppState) -> Snapshot {
-    let storage = &state.storage;
     let metrics = &state.metrics;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -147,7 +146,7 @@ fn collect_snapshot(state: &AppState) -> Snapshot {
 
     let mut snap = Snapshot {
         timestamp: now,
-        backend: String::new(),
+        backend: state.storage.kind().to_owned(),
         store_paths: 0,
         total_nar_size: 0,
         chunks: 0,
@@ -162,31 +161,17 @@ fn collect_snapshot(state: &AppState) -> Snapshot {
         gc_bytes_freed: metrics.gc_bytes_freed_total.get(),
     };
 
-    if storage.supports_cas() {
-        snap.backend = "castore".to_owned();
-        if let Some(cas) = storage
-            .as_any()
-            .downcast_ref::<crate::storage::castore::CastoreBackend>()
-        {
-            let s = cas.cache_stats();
-            snap.store_paths = s.paths;
-            snap.total_nar_size = s.nar_size;
-            snap.chunks = s.chunks;
-            snap.chunk_bytes = s.chunk_bytes;
-            snap.unique_files = s.unique_files;
-            snap.total_file_chunk_refs = s.file_chunk_refs;
-            snap.disk_bytes = s.disk_bytes;
-            snap.inline_chunks = s.inline_chunks;
-            snap.compressed_chunks = s.compressed_chunks;
-        }
-    } else if storage
-        .as_any()
-        .downcast_ref::<crate::storage::nix_store::NixStoreBackend>()
-        .is_some()
-    {
-        snap.backend = "nix-store".to_owned();
-    } else {
-        snap.backend = "filesystem".to_owned();
+    if let Some(cas) = state.castore() {
+        let s = cas.cache_stats();
+        snap.store_paths = s.paths;
+        snap.total_nar_size = s.nar_size;
+        snap.chunks = s.chunks;
+        snap.chunk_bytes = s.chunk_bytes;
+        snap.unique_files = s.unique_files;
+        snap.total_file_chunk_refs = s.file_chunk_refs;
+        snap.disk_bytes = s.disk_bytes;
+        snap.inline_chunks = s.inline_chunks;
+        snap.compressed_chunks = s.compressed_chunks;
     }
 
     snap
@@ -202,7 +187,7 @@ pub fn spawn_history_loop(state: Arc<AppState>, storage_root: &Path) -> PathBuf 
     tokio::spawn(async move {
         // Record one snapshot immediately at startup.
         let db_path = path_clone;
-        record_one(&state, &db_path);
+        record_one(&state, &db_path).await;
 
         let mut interval = tokio::time::interval(SNAPSHOT_INTERVAL);
         // The first tick fires immediately — we already recorded above, so skip it.
@@ -210,7 +195,7 @@ pub fn spawn_history_loop(state: Arc<AppState>, storage_root: &Path) -> PathBuf 
 
         loop {
             interval.tick().await;
-            record_one(&state, &db_path);
+            record_one(&state, &db_path).await;
         }
     });
 
@@ -218,18 +203,26 @@ pub fn spawn_history_loop(state: Arc<AppState>, storage_root: &Path) -> PathBuf 
 }
 
 /// Record a single snapshot, logging errors instead of panicking.
-fn record_one(state: &AppState, db_path: &Path) {
-    let snap = collect_snapshot(state);
-    match open_db(db_path) {
-        Ok(conn) => {
-            if let Err(e) = record_snapshot(&conn, &snap) {
-                tracing::warn!("failed to record cache history snapshot: {e}");
-            }
-        },
-        Err(e) => {
-            tracing::warn!("failed to open cache history database: {e}");
-        },
-    }
+///
+/// Collecting the stats and writing the row both hit SQLite, so they run on
+/// the blocking pool.
+async fn record_one(state: &Arc<AppState>, db_path: &Path) {
+    let state = Arc::clone(state);
+    let db_path = db_path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let snap = collect_snapshot(&state);
+        match open_db(&db_path) {
+            Ok(conn) => {
+                if let Err(e) = record_snapshot(&conn, &snap) {
+                    tracing::warn!("failed to record cache history snapshot: {e}");
+                }
+            },
+            Err(e) => {
+                tracing::warn!("failed to open cache history database: {e}");
+            },
+        }
+    })
+    .await;
 }
 
 /// GC evictions over a trailing window.

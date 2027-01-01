@@ -85,12 +85,6 @@ impl TokenStore {
         self.tokens.len() < before
     }
 
-    /// Look up a token value and return its permissions if valid.
-    #[allow(dead_code)] // used when auth checks move to per-request validation
-    pub fn validate(&self, token_value: &str) -> Option<&Token> {
-        self.tokens.iter().find(|t| t.token == token_value)
-    }
-
     /// Get all bearer token strings that have write permission.
     /// Used for backward compat with the existing auth check.
     pub fn write_tokens(&self) -> Vec<String> {

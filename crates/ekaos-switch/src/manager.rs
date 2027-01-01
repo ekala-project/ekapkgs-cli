@@ -2,10 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
-use futures::channel::oneshot;
 use futures::future::{Either, select};
 use zbus::proxy::CacheProperties;
 use zbus::{Connection, OwnedObjectPath};
@@ -19,6 +18,8 @@ const DAEMON_RELOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const SETTLE_INTERVAL: Duration = Duration::from_millis(250);
 const SETTLE_MAX: Duration = Duration::from_secs(90);
 const BUS_TIMEOUT: Duration = Duration::from_secs(25);
+/// Property reads in flight at once when listing units.
+const CONCURRENT_GETS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobKind {
@@ -57,7 +58,13 @@ pub struct User {
 /// What the switch needs from the system manager.
 pub trait Manager {
     /// Loaded units that are not inactive and not aliases.
-    fn active_units(&mut self) -> Result<BTreeMap<String, UnitState>, Error>;
+    ///
+    /// `UnitState::fragment_path` is read only if `with_fragment_paths`
+    /// is set, and is empty otherwise. It costs one bus call per unit.
+    fn active_units(
+        &mut self,
+        with_fragment_paths: bool,
+    ) -> Result<BTreeMap<String, UnitState>, Error>;
     fn is_active(&mut self, unit: &str) -> Result<bool, Error>;
     fn exec_main_status(&mut self, unit: &str) -> Result<i32, Error>;
     /// Queue a job in `replace` mode.
@@ -149,15 +156,26 @@ trait Login1Manager {
     fn list_users(&self) -> zbus::Result<Vec<(u32, String, OwnedObjectPath)>>;
 }
 
-/// A future that resolves after `duration`, without depending on a
-/// particular async runtime's timers.
-fn sleep(duration: Duration) -> oneshot::Receiver<()> {
-    let (tx, rx) = oneshot::channel();
-    std::thread::spawn(move || {
-        std::thread::sleep(duration);
-        let _ = tx.send(());
-    });
-    rx
+/// A future that resolves after `duration`.
+///
+/// Must be awaited inside `zbus::block_on`: it uses the timer of the
+/// zruntime runtime that drives the calling thread's connections, so it
+/// neither needs another runtime nor spawns a thread per call.
+async fn sleep(duration: Duration) {
+    match zruntime::SharedRuntime::current() {
+        Ok(runtime) => runtime.sleep(duration).await,
+        Err(e) => {
+            // Only when the OS can't provide a runtime; fall back to a
+            // thread for this one wait.
+            tracing::debug!("no runtime timer ({e}); sleeping on a thread");
+            let (tx, rx) = futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(duration);
+                let _ = tx.send(());
+            });
+            let _ = rx.await;
+        },
+    }
 }
 
 /// The system manager on the system bus.
@@ -233,7 +251,7 @@ impl DbusManager {
                 }
                 false
             };
-            match select(Box::pin(finished), sleep(DAEMON_RELOAD_TIMEOUT)).await {
+            match select(Box::pin(finished), Box::pin(sleep(DAEMON_RELOAD_TIMEOUT))).await {
                 Either::Left((true, _)) => Ok(()),
                 Either::Left((false, _)) => Err(Error::Disconnected(what)),
                 Either::Right(_) => Err(Error::Timeout(what)),
@@ -243,30 +261,55 @@ impl DbusManager {
 }
 
 impl Manager for DbusManager {
-    fn active_units(&mut self) -> Result<BTreeMap<String, UnitState>, Error> {
+    fn active_units(
+        &mut self,
+        with_fragment_paths: bool,
+    ) -> Result<BTreeMap<String, UnitState>, Error> {
         zbus::block_on(async {
-            let mut active = BTreeMap::new();
-            for (id, _, _, state, substate, following, path, ..) in
-                self.systemd.list_units().await?
-            {
-                if !following.is_empty() || state == "inactive" {
-                    continue;
-                }
-                // Units can vanish between the two calls.
-                let fragment_path = match self.unit_proxy(path).await {
-                    Ok(unit) => unit.fragment_path().await.unwrap_or_default(),
-                    Err(_) => String::new(),
-                };
-                active.insert(
-                    id,
-                    UnitState {
-                        state,
-                        substate,
-                        fragment_path,
-                    },
+            let listed = self.systemd.list_units().await?;
+            let units = listed
+                .into_iter()
+                .filter(|(_, _, _, state, _, following, ..)| {
+                    following.is_empty() && state != "inactive"
+                })
+                .map(|(id, _, _, state, substate, _, path, ..)| (id, state, substate, path));
+            if !with_fragment_paths {
+                return Ok::<_, zbus::Error>(
+                    units
+                        .map(|(id, state, substate, _)| {
+                            (
+                                id,
+                                UnitState {
+                                    state,
+                                    substate,
+                                    fragment_path: String::new(),
+                                },
+                            )
+                        })
+                        .collect(),
                 );
             }
-            Ok::<_, zbus::Error>(active)
+            let this: &Self = self;
+            let active = futures::stream::iter(units)
+                .map(|(id, state, substate, path)| async move {
+                    // Units can vanish between the two calls.
+                    let fragment_path = match this.unit_proxy(path).await {
+                        Ok(unit) => unit.fragment_path().await.unwrap_or_default(),
+                        Err(_) => String::new(),
+                    };
+                    (
+                        id,
+                        UnitState {
+                            state,
+                            substate,
+                            fragment_path,
+                        },
+                    )
+                })
+                .buffer_unordered(CONCURRENT_GETS)
+                .collect()
+                .await;
+            Ok(active)
         })
         .map_err(Error::Dbus)
     }
@@ -352,10 +395,10 @@ impl Manager for DbusManager {
     fn settle(&mut self) {
         let stream = &mut self.jobs_removed;
         zbus::block_on(async {
-            let mut waited = Duration::ZERO;
-            while waited < SETTLE_MAX {
-                match select(stream.next(), sleep(SETTLE_INTERVAL)).await {
-                    Either::Left((Some(_), _)) => waited += SETTLE_INTERVAL,
+            let started = Instant::now();
+            while started.elapsed() < SETTLE_MAX {
+                match select(stream.next(), Box::pin(sleep(SETTLE_INTERVAL))).await {
+                    Either::Left((Some(_), _)) => {},
                     _ => return,
                 }
             }
@@ -375,5 +418,28 @@ impl Manager for DbusManager {
             )
         })
         .map_err(Error::Dbus)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_uses_the_block_on_timer() {
+        let started = Instant::now();
+        zbus::block_on(async {
+            // A signal that never comes loses to the timer.
+            match select(
+                futures::future::pending::<()>(),
+                Box::pin(sleep(Duration::from_millis(20))),
+            )
+            .await
+            {
+                Either::Left(_) => unreachable!(),
+                Either::Right(_) => {},
+            }
+        });
+        assert!(started.elapsed() >= Duration::from_millis(20));
     }
 }

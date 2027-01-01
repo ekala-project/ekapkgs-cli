@@ -84,12 +84,11 @@ which = "7"
 fuser = "0.15"
 
 sd-notify = "0.4"
+# The async runtime behind zbus::block_on; ekaos-switch uses its timer.
+zruntime = { version = "0.2", default-features = false, features = ["runtime", "helper"] }
 listenfd = "1"
 tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms", "background_threads_runtime_support"] }
 tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }
-
-aws-sdk-s3 = "1"
-aws-config = { version = "1", features = ["behavior-version-latest"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -89,6 +89,8 @@ pub enum StorageConfig {
         /// Optional GC configuration.
         gc: Option<GcRawConfig>,
     },
+    /// Recognised so old configs parse, but not supported: selecting it fails
+    /// at startup with an error.
     #[serde(rename = "s3")]
     #[allow(dead_code)]
     S3 {

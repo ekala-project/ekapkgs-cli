@@ -46,8 +46,43 @@ impl BuildOutput {
 #[derive(Debug, Deserialize)]
 pub struct DerivationShowOutput {
     pub derivations: std::collections::HashMap<String, DerivationInfo>,
-    #[allow(dead_code)]
     pub version: Option<u32>,
+}
+
+impl DerivationShowOutput {
+    /// Sorted, deduplicated output paths of every derivation, as full store
+    /// paths.
+    pub fn output_paths(&self) -> Vec<String> {
+        self.collect_outputs(|_| true)
+    }
+
+    /// Sorted, deduplicated output paths of the fixed-output derivations
+    /// (outputs with a `hash` set): fetched sources such as tarballs, git
+    /// checkouts and patches rather than build results.
+    pub fn fod_paths(&self) -> Vec<String> {
+        self.collect_outputs(|output| output.hash.is_some())
+    }
+
+    fn collect_outputs(&self, keep: impl Fn(&DerivationOutput) -> bool) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .derivations
+            .values()
+            .flat_map(|drv| drv.outputs.values())
+            .filter(|output| keep(output))
+            .filter_map(|output| output.path.as_deref())
+            // New format uses bare hash-name; normalize to full store paths.
+            .map(|path| {
+                if path.starts_with("/nix/store/") {
+                    path.to_owned()
+                } else {
+                    format!("/nix/store/{path}")
+                }
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
 }
 
 /// Result of evaluating a derivation closure via `nix derivation show -r`.
@@ -115,17 +150,6 @@ pub struct DerivationOutput {
     pub hash_algo: Option<String>,
 }
 
-/// Evaluate an installable and return its build output metadata.
-///
-/// Calls `nix build <installable> --dry-run --json`.
-pub fn eval_build_outputs(installable: &Installable) -> Result<Vec<BuildOutput>, NixError> {
-    NixCommand::new(&["build"])
-        .arg(&installable.raw)
-        .arg("--dry-run")
-        .arg("--json")
-        .json()
-}
-
 /// Whether a flake installable such as `.#foo.bar` evaluates to a derivation.
 ///
 /// Evaluates `<installable>.type`, which forces the value no further than
@@ -167,6 +191,23 @@ pub fn build_out_paths(
     Ok(paths)
 }
 
+/// Build an installable and return the store path of its `out` output.
+///
+/// Calls `nix build <installable> --json <extra>`; pass `--no-link` or
+/// `--out-link <path>` in `extra`. Returns `None` when nix reports no
+/// output, so callers can word that error themselves.
+pub fn build_out(installable: &str, extra: &[&str]) -> Result<Option<String>, NixError> {
+    let outputs: Vec<BuildOutput> = NixCommand::new(&["build"])
+        .arg(installable)
+        .arg("--json")
+        .args(extra.iter().copied())
+        .json()?;
+    Ok(outputs
+        .first()
+        .and_then(BuildOutput::out)
+        .map(str::to_owned))
+}
+
 /// Get the full derivation closure for an installable.
 ///
 /// Calls `nix derivation show -r <installable>` and extracts all output
@@ -203,7 +244,7 @@ fn closure_paths(
     }
     let show: DerivationShowOutput = cmd.json()?;
 
-    Ok(collect_output_paths(&show))
+    Ok(show.output_paths())
 }
 
 /// Get the output store paths of an installable, without any dependencies.
@@ -221,28 +262,7 @@ pub fn output_paths(installable: &Installable) -> Result<Vec<String>, NixError> 
         .arg(&installable.raw)
         .json()?;
 
-    Ok(collect_output_paths(&show))
-}
-
-/// Collect the sorted, deduplicated output paths from `nix derivation show`.
-fn collect_output_paths(show: &DerivationShowOutput) -> Vec<String> {
-    let mut paths = Vec::new();
-    for drv in show.derivations.values() {
-        for output in drv.outputs.values() {
-            if let Some(path) = &output.path {
-                // New format uses bare hash-name; normalize to full store paths.
-                if path.starts_with("/nix/store/") {
-                    paths.push(path.clone());
-                } else {
-                    paths.push(format!("/nix/store/{path}"));
-                }
-            }
-        }
-    }
-
-    paths.sort();
-    paths.dedup();
-    paths
+    Ok(show.output_paths())
 }
 
 /// Get the raw derivation graph JSON for an installable.
@@ -254,36 +274,6 @@ pub fn derivation_graph_json(installable: &Installable) -> Result<Vec<u8>, NixEr
         .arg(&installable.raw)
         .output()?;
     Ok(output.stdout)
-}
-
-/// Extract fixed-output derivation (FOD) output paths from a derivation graph.
-///
-/// FODs are derivations whose outputs have a `hash` field set. These represent
-/// fetched sources (tarballs, git checkouts, patches) rather than build results.
-pub fn extract_fod_paths(installable: &Installable) -> Result<Vec<String>, NixError> {
-    let show: DerivationShowOutput = NixCommand::new(&["derivation", "show"])
-        .arg("-r")
-        .arg(&installable.raw)
-        .json()?;
-
-    let mut fod_paths = Vec::new();
-    for drv in show.derivations.values() {
-        for output in drv.outputs.values() {
-            if output.hash.is_some() {
-                if let Some(path) = &output.path {
-                    if path.starts_with("/nix/store/") {
-                        fod_paths.push(path.clone());
-                    } else {
-                        fod_paths.push(format!("/nix/store/{path}"));
-                    }
-                }
-            }
-        }
-    }
-
-    fod_paths.sort();
-    fod_paths.dedup();
-    Ok(fod_paths)
 }
 
 /// Load a single derivation's metadata via `nix derivation show <drv_path>`.
@@ -327,6 +317,27 @@ mod tests {
         .unwrap();
         assert_eq!(outputs[0].out(), None);
         assert_eq!(outputs[0].paths().collect::<Vec<_>>(), ["/nix/store/a-bin"]);
+    }
+
+    #[test]
+    fn show_output_and_fod_paths() {
+        let show: DerivationShowOutput = serde_json::from_str(
+            r#"{"version":4,"derivations":{
+                "a.drv":{"outputs":{"out":{"path":"aaa-a"},"dev":{"path":"/nix/store/aaa-a-dev"}}},
+                "src.drv":{"outputs":{"out":{"path":"sss-src","hash":"abc","hashAlgo":"sha256"}}},
+                "ca.drv":{"outputs":{"out":{}}}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            show.output_paths(),
+            [
+                "/nix/store/aaa-a",
+                "/nix/store/aaa-a-dev",
+                "/nix/store/sss-src"
+            ]
+        );
+        assert_eq!(show.fod_paths(), ["/nix/store/sss-src"]);
     }
 
     #[test]

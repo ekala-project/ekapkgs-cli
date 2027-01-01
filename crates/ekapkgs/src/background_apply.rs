@@ -8,12 +8,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 fn cache_dir() -> color_eyre::Result<PathBuf> {
-    let dir = directories::ProjectDirs::from("", "", "ekapkgs")
-        .map(|d| d.cache_dir().to_path_buf())
-        .unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            PathBuf::from(home).join(".cache/ekapkgs")
-        });
+    let dir = crate::dirs::cache_dir();
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -25,21 +20,10 @@ fn cache_dir() -> color_eyre::Result<PathBuf> {
 /// after completion.
 pub fn schedule_home_apply() -> color_eyre::Result<()> {
     // Cancel any pending (not yet started) apply timer.
-    let _ = Command::new("systemctl")
-        .args(["--user", "stop", "ekapkgs-home-apply.timer"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    crate::systemd_user::run(&["stop", "ekapkgs-home-apply.timer"]);
 
     // Check if an apply is currently running.
-    let active = Command::new("systemctl")
-        .args(["--user", "is-active", "ekapkgs-home-apply.service"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-
-    if active {
+    if crate::systemd_user::is_active("ekapkgs-home-apply.service") {
         // An apply is running. Mark that we need a re-run after it finishes.
         let flag = cache_dir()?.join("apply-pending");
         std::fs::write(&flag, "")?;

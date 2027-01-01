@@ -58,7 +58,7 @@ pub fn execute(
     // Build the streaming script.
     let spinner = ekapkgs_ui::progress::spinner("Building Docker image derivation...");
 
-    let build_output: Vec<serde_json::Value> = NixCommand::new(&["build"])
+    let build_output: Vec<ekapkgs_nix::eval::BuildOutput> = NixCommand::new(&["build"])
         .arg("--expr")
         .arg(&nix_expr)
         .arg("--json")
@@ -69,9 +69,7 @@ pub fn execute(
 
     let stream_script = build_output
         .first()
-        .and_then(|o| o.get("outputs"))
-        .and_then(|o| o.get("out"))
-        .and_then(|v| v.as_str())
+        .and_then(ekapkgs_nix::eval::BuildOutput::out)
         .ok_or_else(|| eyre!("failed to get output path from nix build"))?;
 
     tracing::info!("Stream script: {stream_script}");

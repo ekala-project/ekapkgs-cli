@@ -170,7 +170,10 @@ impl PackStore {
     ) -> std::io::Result<Option<Vec<u8>>> {
         let (id, offset) = loc;
         let Some(file) = self.reader(id)? else {
-            tracing::warn!("pack {id} missing for chunk {}", hex(digest));
+            tracing::warn!(
+                "pack {id} missing for chunk {}",
+                data_encoding::HEXLOWER.encode(digest)
+            );
             return Ok(None);
         };
         let mut buf = vec![0u8; RECORD_OVERHEAD as usize + size];
@@ -189,7 +192,7 @@ impl PackStore {
         {
             tracing::warn!(
                 "pack {id} record at offset {offset} does not match chunk {}",
-                hex(digest)
+                data_encoding::HEXLOWER.encode(digest)
             );
             return Ok(None);
         }
@@ -223,10 +226,6 @@ fn parse_pack_name(name: &str) -> Option<u32> {
         .strip_suffix(".dat")?
         .parse()
         .ok()
-}
-
-fn hex(bytes: &[u8; 32]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(unix)]

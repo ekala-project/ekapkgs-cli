@@ -24,16 +24,10 @@ pub fn execute(packages: &[String], flake: &str, command: &[String]) -> color_ey
         tracing::info!("Trying {pkgs_display}...");
     }
 
-    let mut cmd = NixCommand::new(&["shell"]);
-    for inst in &installables {
-        cmd = cmd.arg(inst);
-    }
+    let mut cmd = NixCommand::new(&["shell"]).args(&installables);
 
     if !command.is_empty() {
-        cmd = cmd.arg("--command");
-        for arg in command {
-            cmd = cmd.arg(arg);
-        }
+        cmd = cmd.arg("--command").args(command);
     }
 
     let err = cmd.exec().unwrap_err();

@@ -1654,9 +1654,7 @@ async fn test_castore_negotiate_chunks_with_existing() {
     .await;
 
     let chunk_hash = blake3::hash(content);
-    let have_digest = ekapkgs_protocol::ekapkgs::v1::B3Digest {
-        digest: chunk_hash.as_bytes().to_vec(),
-    };
+    let have_digest = ekapkgs_protocol::ekapkgs::v1::B3Digest::from(chunk_hash.as_bytes());
 
     use ekapkgs_protocol::ekapkgs::v1::ChunkNegotiateRequest;
     use ekapkgs_protocol::ekapkgs::v1::cache_service_client::CacheServiceClient;
@@ -2048,9 +2046,7 @@ async fn test_castore_push_negotiate_rpc() {
         .directories
         .iter()
         .map(|(digest, dir)| CaDirectoryData {
-            digest: Some(B3Digest {
-                digest: digest.to_vec(),
-            }),
+            digest: Some(B3Digest::from(digest)),
             directory: Some(dir.clone()),
         })
         .collect();

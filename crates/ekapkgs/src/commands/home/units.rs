@@ -15,9 +15,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use yansi::Paint;
+
+use crate::systemd_user::{is_active, run as systemctl};
 
 /// Unit types that home generations may declare and that we reconcile.
 const UNIT_SUFFIXES: &[&str] = &[".service", ".socket", ".timer", ".path"];
@@ -227,28 +228,7 @@ fn is_wanted(wanted_by: &[String]) -> bool {
 }
 
 fn user_manager_available() -> bool {
-    Command::new("systemctl")
-        .args(["--user", "show-environment"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn is_active(unit: &str) -> bool {
-    Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", unit])
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn systemctl(args: &[&str]) -> bool {
-    Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .stdout(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    systemctl(&["show-environment"])
 }
 
 #[cfg(test)]
